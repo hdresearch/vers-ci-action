@@ -66,6 +66,7 @@ class PrConfig:
 @dataclasses.dataclass
 class TestConfig:
     patterns: list[str] = dataclasses.field(default_factory=list)
+    patterns_inferred: bool = False
     command: str | list[str] | None = None
     concurrency: int = 8
     timeout_secs: int = 120
@@ -194,15 +195,40 @@ def _as_command(data: dict[str, Any], key: str, field_name: str) -> str | list[s
 
 
 def _infer_test_patterns(command: str | list[str] | None) -> list[str]:
-    """Infer sensible test discovery globs from a minimal `test = "..."` command."""
+    """Infer standard test discovery globs from a minimal `test = "..."` command."""
     if command is None:
         return []
     cmd_text = " ".join(command) if isinstance(command, list) else command
     low = cmd_text.lower()
     if "pytest" in low or "unittest" in low or "python" in low:
-        return ["tests/**/test_*.py", "test/**/test_*.py"]
+        return ["**/test_*.py", "**/*_test.py"]
     if "bun test" in low or "vitest" in low or "jest" in low:
-        return ["**/*.test.ts", "**/*.test.tsx", "**/*.spec.ts"]
+        return [
+            "**/*.test.ts",
+            "**/*.test.tsx",
+            "**/*.test.js",
+            "**/*.test.jsx",
+            "**/*.test.mts",
+            "**/*.test.mjs",
+            "**/*.test.cts",
+            "**/*.test.cjs",
+            "**/*.spec.ts",
+            "**/*.spec.tsx",
+            "**/*.spec.js",
+            "**/*.spec.jsx",
+            "**/*.spec.mts",
+            "**/*.spec.mjs",
+            "**/*.spec.cts",
+            "**/*.spec.cjs",
+            "**/*_test.ts",
+            "**/*_test.tsx",
+            "**/*_test.js",
+            "**/*_test.jsx",
+            "**/*_spec.ts",
+            "**/*_spec.tsx",
+            "**/*_spec.js",
+            "**/*_spec.jsx",
+        ]
     return []
 
 
@@ -281,8 +307,10 @@ def load_config(repo_dir: pathlib.Path, config_path: str | pathlib.Path | None =
     _check_keys("[test]", test_tbl, _TEST_KEYS)
     test_command = _as_command(test_tbl, "command", "test.command")
     patterns = _as_str_list(test_tbl, "pattern", "test.pattern", allow_scalar=True)
+    patterns_inferred = False
     if not patterns:
         patterns = _infer_test_patterns(test_command)
+        patterns_inferred = bool(patterns)
 
     junit_format = _as_opt_str(test_tbl, "junit_format", "test.junit_format") or "auto"
     if junit_format not in VALID_JUNIT_FORMATS:
@@ -292,6 +320,7 @@ def load_config(repo_dir: pathlib.Path, config_path: str | pathlib.Path | None =
 
     test_cfg = TestConfig(
         patterns=patterns,
+        patterns_inferred=patterns_inferred,
         command=test_command,
         concurrency=_as_pos_int(test_tbl, "concurrency", "test.concurrency", 8) or 8,
         timeout_secs=_as_pos_int(test_tbl, "timeout_secs", "test.timeout_secs", 120) or 120,
@@ -362,10 +391,12 @@ def apply_cli_overrides(cfg: VersCiConfig, args: argparse.Namespace) -> VersCiCo
 
     if getattr(args, "pattern", None):
         out.test.patterns = list(args.pattern)
+        out.test.patterns_inferred = False
     if getattr(args, "test_command", None) is not None:
         out.test.command = args.test_command
         if not out.test.patterns:
             out.test.patterns = _infer_test_patterns(out.test.command)
+            out.test.patterns_inferred = bool(out.test.patterns)
     if getattr(args, "concurrency", None) is not None:
         if args.concurrency < 1:
             raise ConfigError("--concurrency must be >= 1")

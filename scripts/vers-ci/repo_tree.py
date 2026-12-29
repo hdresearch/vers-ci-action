@@ -70,6 +70,9 @@ def _glob_regex(pattern: str) -> str:
         elif pattern[i] == "*":
             out += "[^/]*"
             i += 1
+        elif pattern[i] == "?":
+            out += "[^/]"
+            i += 1
         else:
             out += re.escape(pattern[i])
             i += 1

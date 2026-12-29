@@ -241,12 +241,18 @@ def discover_test_files(
     repo_dir: pathlib.Path,
     *,
     patterns: list[str],
+    tree: Tree | None = None,
     explicit_files: list[str] | None = None,
     file_list_path: pathlib.Path | None = None,
     offset: int = 0,
     max_files: int | None = None,
 ) -> list[str]:
-    """Discover sorted repo-relative test file paths matching globs or explicit lists."""
+    """Discover sorted repo-relative test file paths matching globs or explicit lists.
+
+    Matches against the git checkout tree (`tree` or `checkout_tree(repo_dir)`) when available
+    so git-ignored directories like `.venv/` or `node_modules/` are never collected and `**/`
+    globs match at the repository root as well as nested subdirectories.
+    """
     found: set[str] = set()
     if explicit_files:
         for f in explicit_files:
@@ -259,14 +265,20 @@ def discover_test_files(
             if rel and not rel.startswith("#"):
                 found.add(rel)
     if not explicit_files and not file_list_path:
-        for pat in patterns:
-            for p in repo_dir.glob(pat):
-                if p.is_file():
-                    found.add(p.relative_to(repo_dir).as_posix())
-            if not found and "**/" in pat:
-                suffix = pat.split("**/", 1)[1]
-                for p in repo_dir.rglob("*"):
-                    if p.is_file() and fnmatch.fnmatch(p.name, suffix):
+        active_tree = tree
+        if active_tree is None:
+            try:
+                active_tree = checkout_tree(repo_dir)
+            except Exception:
+                active_tree = None
+        if active_tree is not None:
+            for rel in select(active_tree, patterns):
+                if (repo_dir / rel).is_file():
+                    found.add(rel)
+        else:
+            for pat in patterns:
+                for p in repo_dir.glob(pat):
+                    if p.is_file():
                         found.add(p.relative_to(repo_dir).as_posix())
 
     ordered = sorted(found)
@@ -600,9 +612,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     if cfg.test.command is None:
         raise ConfigError("Set `test` / `[test].command` in vers-ci.toml or pass --test-command")
 
+    if not cfg.test.patterns and not args.file and not args.file_list:
+        raise ConfigError(
+            "No test file pattern configured or inferred; set `[test].pattern` in vers-ci.toml or pass --pattern"
+        )
+
+    tree = checkout_tree(repo_dir)
     files = discover_test_files(
         repo_dir,
         patterns=cfg.test.patterns,
+        tree=tree,
         explicit_files=args.file or None,
         file_list_path=pathlib.Path(args.file_list) if args.file_list else None,
         offset=args.offset,
@@ -611,8 +630,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not files:
         print("ERROR: No test files matched the given pattern(s).", file=sys.stderr)
         return 2
+    if cfg.test.patterns_inferred and not args.file and not args.file_list:
+        preview = ", ".join(cfg.test.patterns[:4]) + ("..." if len(cfg.test.patterns) > 4 else "")
+        print(
+            f"[run] Discovered {len(files)} test file(s) via inferred patterns ({preview}); "
+            "set [test].pattern in vers-ci.toml to customize",
+            flush=True,
+        )
 
-    tree = checkout_tree(repo_dir)
     key_info = _cache_key_from_args(args, tree, cfg)
     base_name = _base_prefix(cfg.project) + key_info["cache_key"]
     base_snap_id = args.base_snapshot

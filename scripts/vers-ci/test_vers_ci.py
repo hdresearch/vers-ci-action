@@ -183,9 +183,17 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg.project, "my_service")
             self.assertEqual(cfg.base.setup_cmd, "python3 -m pip install -r requirements.txt")
             self.assertEqual(cfg.test.command, "pytest -q {file}")
-            self.assertEqual(cfg.test.patterns, ["tests/**/test_*.py", "test/**/test_*.py"])
+            self.assertEqual(cfg.test.patterns, ["**/test_*.py", "**/*_test.py"])
+            self.assertTrue(cfg.test.patterns_inferred)
             self.assertIn("requirements*.txt", cfg.base.cache_globs)
             self.assertIn("bun.lock", cfg.base.cache_globs)
+
+            write(repo, "vers-ci.toml", 'setup = "bun install"\ntest = "bun test {file}"\n')
+            js_cfg = vers_ci_config.load_config(repo)
+            self.assertIn("**/*.test.ts", js_cfg.test.patterns)
+            self.assertIn("**/*.test.js", js_cfg.test.patterns)
+            self.assertIn("**/*.spec.tsx", js_cfg.test.patterns)
+            self.assertIn("**/*_test.ts", js_cfg.test.patterns)
 
             write(repo, "vers-ci.toml", 'setup = "echo a"\n[base]\nsetup_cmd = "echo b"\n')
             with self.assertRaises(vers_ci_config.ConfigError):
@@ -418,6 +426,36 @@ cleanup_pr = true
         self.assertEqual(report["base_snapshot_id"], base_info["snapshot_id"])
         self.assertEqual(report["pr_snapshot"]["sync"]["steps"], ["prep"])
         self.assertEqual(report["summary"]["files_failed"], 1)
+
+    def test_two_line_config_discovers_all_pytest_layouts_and_ignores_gitignored(self) -> None:
+        # Four test files (1 passing, 3 failing in root, *_test.py, and nested pkg/) plus a
+        # gitignored .venv test file: two-line config must run all 4 repo tests, fail, and skip .venv.
+        (self.repo / "tests" / "test_alpha.py").unlink()
+        (self.repo / "tests" / "test_beta.py").unlink()
+        write(self.repo, ".gitignore", ".venv/\n__pycache__/\n")
+        write(
+            self.repo,
+            "vers-ci.toml",
+            'setup = "true"\n'
+            'test = "python3 {file}"\n',
+        )
+        write(self.repo, "tests/test_ok.py", "print('tests/test_ok.py::test_ok PASSED')\n")
+        write(self.repo, "tests/other_test.py", "import sys\nprint('FAILED tests/other_test.py::test_fail')\nsys.exit(1)\n")
+        write(self.repo, "test_root.py", "import sys\nprint('FAILED test_root.py::test_fail')\nsys.exit(1)\n")
+        write(self.repo, "pkg/test_sub.py", "import sys\nprint('FAILED pkg/test_sub.py::test_fail')\nsys.exit(1)\n")
+        write(self.repo, ".venv/lib/test_ignored.py", "raise SystemExit(1)\n")
+
+        json_path = self.tmp / "two_line_4files.json"
+        code, out = self.cli("run", "--json-out", str(json_path))
+        self.assertEqual(code, 1, out)
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        discovered = sorted(r["file"] for r in report["results"])
+        self.assertEqual(
+            discovered,
+            ["pkg/test_sub.py", "test_root.py", "tests/other_test.py", "tests/test_ok.py"],
+        )
+        self.assertEqual(report["summary"]["files_passed"], 1)
+        self.assertEqual(report["summary"]["files_failed"], 3)
 
     def test_daemon_update_rolls_base_cache_key(self) -> None:
         code, out = self.cli("build-base")

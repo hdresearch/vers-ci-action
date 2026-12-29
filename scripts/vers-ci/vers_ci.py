@@ -40,6 +40,9 @@ from vmm_client import VmmClient, VmmError
 # vers-vmm rejects request bodies over 1 MiB.
 UPLOAD_CHUNK_BYTES = 1_000_000
 
+# Files injected into generic sandboxes; hashed into base cache keys so action updates roll bases.
+GUEST_DAEMON_FILES = ("guest_daemon.py", "repo_tree.py")
+
 # Bootstrapper that launches guest_daemon.py on any stock Burst template (no custom rootfs needed).
 _GENERIC_DAEMON_BOOTSTRAP = (
     "import base64,json,os,pathlib,sys,zlib;"
@@ -53,11 +56,21 @@ _GENERIC_DAEMON_BOOTSTRAP = (
 )
 
 
+def daemon_digest() -> str:
+    """Hash the guest daemon files injected into sandboxes so updates invalidate old bases."""
+    hasher = hashlib.sha256()
+    for name in GUEST_DAEMON_FILES:
+        hasher.update(name.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(hashlib.sha256((SCRIPT_DIR / name).read_bytes()).digest())
+    return hasher.hexdigest()
+
+
 def build_generic_daemon_command(guest_port: int) -> list[str]:
     """Build a self-bootstrapping command that runs `guest_daemon.py` on any stock Python template."""
     files = {
         name: (SCRIPT_DIR / name).read_text(encoding="utf-8")
-        for name in ("guest_daemon.py", "repo_tree.py")
+        for name in GUEST_DAEMON_FILES
     }
     raw = json.dumps(files, separators=(",", ":")).encode("utf-8")
     encoded = base64.b64encode(zlib.compress(raw, level=9)).decode("ascii")
@@ -71,26 +84,42 @@ def compute_cache_key(
     template: str | None = None,
     setup_cmd: str | None = None,
     setup_env: dict[str, str] | None = None,
+    prep_cmd: str | None = None,
+    prep_env: dict[str, str] | None = None,
+    prep_watch_globs: list[str] | None = None,
     extra_salt: str = "",
 ) -> dict[str, Any]:
-    """Compute base snapshot cache key from template, setup command/env, and watched lockfiles."""
-    matched = select(tree, cache_globs or [])
+    """Compute base snapshot cache key from daemon code, template, setup, and watched inputs.
+
+    When `prep_cmd` is paired with `prep_watch_globs`, `build-base` bakes `prep_cmd` into the
+    base snapshot and hashes `prep_cmd`, `prep_env`, and the matched watched files into this
+    key so edits or deletions to watched files start clean instead of running on stale output.
+    When `prep_cmd` has no `prep_watch_globs`, `build-base` leaves `prep_cmd` unrun so each PR
+    runs it once on clean pre-prep state.
+    """
+    matched_cache = select(tree, cache_globs or [])
+    bake_prep = bool(prep_cmd and prep_watch_globs)
+    matched_prep = select(tree, prep_watch_globs or []) if bake_prep else {}
     digest = hashlib.sha256(
         json.dumps(
             [
                 extra_salt,
                 "generic",
+                daemon_digest(),
                 template or "",
                 setup_cmd or "",
                 sorted((setup_env or {}).items()),
-                tree_digest(matched),
+                tree_digest(matched_cache),
+                prep_cmd if bake_prep else "",
+                sorted((prep_env or {}).items()) if bake_prep else [],
+                tree_digest(matched_prep) if bake_prep else "",
             ]
         ).encode()
     ).hexdigest()
     return {
         "cache_key": digest[:16],
         "sha256": digest,
-        "files_hashed": len(matched),
+        "files_hashed": len(matched_cache.keys() | matched_prep.keys()),
     }
 
 
@@ -107,6 +136,9 @@ def _cache_key_from_args(args: argparse.Namespace, tree: Tree, cfg: VersCiConfig
         template=cfg.template,
         setup_cmd=cfg.base.setup_cmd,
         setup_env=cfg.base.env,
+        prep_cmd=cfg.pr.prep_cmd,
+        prep_env=cfg.pr.env,
+        prep_watch_globs=cfg.pr.prep_watch_globs,
         extra_salt=args.salt,
     )
 
@@ -152,20 +184,23 @@ def sync_guest(
 
     run_prep = False
     if cfg.pr.prep_cmd:
-        prep_inputs = select(tree, cfg.pr.prep_watch_globs) if cfg.pr.prep_watch_globs else tree
-        prep_key = hashlib.sha256(
-            json.dumps(
-                [cfg.pr.prep_cmd, sorted(cfg.pr.env.items()), tree_digest(prep_inputs)]
-            ).encode()
-        ).hexdigest()
-        keys["prep"] = prep_key
-        if stage == "base" or from_rootfs or not cfg.pr.prep_watch_globs:
+        if cfg.pr.prep_watch_globs:
+            prep_inputs = select(tree, cfg.pr.prep_watch_globs)
+            prep_key = hashlib.sha256(
+                json.dumps(
+                    [cfg.pr.prep_cmd, sorted(cfg.pr.env.items()), tree_digest(prep_inputs)]
+                ).encode()
+            ).hexdigest()
+            keys["prep"] = prep_key
+            if stage == "base" or from_rootfs or guest_keys.get("prep") != prep_key:
+                run_prep = True
+            else:
+                changed = dict.fromkeys(upload + deleted, "")
+                run_prep = bool(select(changed, cfg.pr.prep_watch_globs))
+        elif stage != "base":
+            # Without prep_watch_globs, build-base leaves prep_cmd unrun so every PR
+            # runs prep_cmd once on clean pre-prep state rather than stale prior output.
             run_prep = True
-        elif guest_keys.get("prep") != prep_key:
-            run_prep = True
-        else:
-            changed = dict.fromkeys(upload + deleted, "")
-            run_prep = bool(select(changed, cfg.pr.prep_watch_globs))
 
     steps: list[str] = []
     if run_setup:

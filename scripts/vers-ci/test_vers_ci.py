@@ -316,7 +316,8 @@ cleanup_pr = true
         self.assertEqual(root.attrib["tests"], "2")
         self.assertEqual(root.attrib["failures"], "0")
 
-        # Modifying schema/model.txt -> prep_cmd MUST re-run!
+        # Modifying schema/model.txt changes the base cache key so the PR starts clean
+        # (never running prep_cmd on top of stale output from main's base snapshot).
         write(self.repo, "schema/model.txt", "s2\n")
         write(
             self.repo,
@@ -328,7 +329,110 @@ cleanup_pr = true
         code, out = self.cli("run", "--json-out", str(json_path))
         self.assertEqual(code, 0, out)
         report2 = json.loads(json_path.read_text(encoding="utf-8"))
-        self.assertEqual(report2["pr_snapshot"]["sync"]["steps"], ["prep"])
+        self.assertIsNone(report2["base_snapshot_id"])
+        self.assertEqual(report2["pr_snapshot"]["sync"]["steps"], ["setup", "prep"])
+
+    def test_deleted_prep_input_starts_clean_and_fails(self) -> None:
+        (self.repo / "tests" / "test_beta.py").unlink()
+        write(self.repo, "schema/a.txt", "a\n")
+        write(self.repo, "schema/b.txt", "b\n")
+        write(
+            self.repo,
+            "vers-ci.toml",
+            'project = "pydemo"\n'
+            'template = "python"\n'
+            '[base]\n'
+            'cache_globs = ["requirements.txt"]\n'
+            'setup_cmd = "true"\n'
+            '[pr]\n'
+            'prep_watch_globs = ["schema/**/*"]\n'
+            'prep_cmd = "mkdir -p .gen && for f in schema/*.txt; do [ -f \\"$f\\" ] && cp \\"$f\\" .gen/; done"\n'
+            '[test]\n'
+            'pattern = "tests/**/test_*.py"\n'
+            'command = "python3 {file}"\n',
+        )
+        write(
+            self.repo,
+            "tests/test_alpha.py",
+            "import pathlib, sys\n"
+            "if not pathlib.Path('.gen/b.txt').exists():\n"
+            "    print('FAILED tests/test_alpha.py::test_needs_b - Missing .gen/b.txt')\n"
+            "    sys.exit(1)\n"
+            "print('tests/test_alpha.py::test_needs_b PASSED')\n",
+        )
+        code, out = self.cli("build-base")
+        self.assertEqual(code, 0, out)
+        code, out = self.cli("run")
+        self.assertEqual(code, 0, out)
+
+        # Deleting schema/b.txt must start clean (no stale .gen/b.txt) and FAIL.
+        (self.repo / "schema" / "b.txt").unlink()
+        json_path = self.tmp / "deleted_schema.json"
+        code, out = self.cli("run", "--json-out", str(json_path))
+        self.assertEqual(code, 1, out)
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertIsNone(report["base_snapshot_id"])
+        self.assertEqual(report["pr_snapshot"]["sync"]["steps"], ["setup", "prep"])
+        self.assertEqual(report["summary"]["files_failed"], 1)
+
+    def test_prep_without_watch_globs_runs_on_clean_pre_prep_base(self) -> None:
+        (self.repo / "tests" / "test_beta.py").unlink()
+        write(self.repo, "schema/a.txt", "a\n")
+        write(self.repo, "schema/b.txt", "b\n")
+        write(
+            self.repo,
+            "vers-ci.toml",
+            'project = "pydemo"\n'
+            'template = "python"\n'
+            '[base]\n'
+            'cache_globs = ["requirements.txt"]\n'
+            'setup_cmd = "touch .setup_done"\n'
+            '[pr]\n'
+            'prep_cmd = "mkdir -p .gen && for f in schema/*.txt; do [ -f \\"$f\\" ] && cp \\"$f\\" .gen/; done"\n'
+            '[test]\n'
+            'pattern = "tests/**/test_*.py"\n'
+            'command = "python3 {file}"\n',
+        )
+        write(
+            self.repo,
+            "tests/test_alpha.py",
+            "import pathlib, sys\n"
+            "assert pathlib.Path('.setup_done').exists()\n"
+            "if not pathlib.Path('.gen/b.txt').exists():\n"
+            "    print('FAILED tests/test_alpha.py::test_needs_b - Missing .gen/b.txt')\n"
+            "    sys.exit(1)\n"
+            "print('tests/test_alpha.py::test_needs_b PASSED')\n",
+        )
+        base_out = self.tmp / "base_noprep.json"
+        code, out = self.cli("build-base", "--out", str(base_out))
+        self.assertEqual(code, 0, out)
+        base_info = json.loads(base_out.read_text(encoding="utf-8"))
+        self.assertEqual(base_info["sync"]["steps"], ["setup"])
+
+        # PR resumes the clean pre-prep base and runs prep once.
+        (self.repo / "schema" / "b.txt").unlink()
+        json_path = self.tmp / "pr_noprep.json"
+        code, out = self.cli("run", "--json-out", str(json_path))
+        self.assertEqual(code, 1, out)
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["base_snapshot_id"], base_info["snapshot_id"])
+        self.assertEqual(report["pr_snapshot"]["sync"]["steps"], ["prep"])
+        self.assertEqual(report["summary"]["files_failed"], 1)
+
+    def test_daemon_update_rolls_base_cache_key(self) -> None:
+        code, out = self.cli("build-base")
+        self.assertEqual(code, 0, out)
+        orig_digest = vers_ci.daemon_digest
+        try:
+            vers_ci.daemon_digest = lambda: "deadbeef" * 8
+            json_path = self.tmp / "daemon_bump.json"
+            code, out = self.cli("run", "--json-out", str(json_path))
+            self.assertEqual(code, 0, out)
+            report = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertIsNone(report["base_snapshot_id"])
+            self.assertEqual(report["pr_snapshot"]["sync"]["steps"], ["setup", "prep"])
+        finally:
+            vers_ci.daemon_digest = orig_digest
 
     def test_cold_pr_without_base_runs_setup_and_prep(self) -> None:
         json_path = self.tmp / "cold.json"

@@ -69,7 +69,7 @@ jobs:
 That's it. On pushes to `main`, `build-base` boots a clean sandbox, runs `setup` (leaving installed dependencies and any background services warm in memory), and saves a base snapshot. On pull requests, `run` resumes that snapshot, syncs changed files, takes a PR snapshot, and runs each matching test file in its own isolated microVM in parallel.
 
 > [!NOTE]
-> Whenever a PR changes a lockfile, `setup_cmd`, or `template`, `run` starts from a clean sandbox instead of reusing the previous base snapshot, so removed packages cannot hide behind stale state. `VERS_API_KEY` stays on the GitHub Actions runner and is never passed into guest VMs, and `{file}` is substituted without shell evaluation.
+> Whenever a PR changes a lockfile, a `prep_watch_globs` input, `setup_cmd`, `prep_cmd`, `template`, or the action's guest daemon version, `run` starts from a clean sandbox instead of reusing the previous base snapshot, so removed packages or schemas cannot hide behind stale state. `VERS_API_KEY` stays on the GitHub Actions runner and is never passed into guest VMs, and `{file}` is substituted without shell evaluation.
 
 ## Configuration
 
@@ -148,6 +148,10 @@ See [`examples/vers-ci-python.toml`](./examples/vers-ci-python.toml) for a comme
 
 - GitHub Actions workflow ([`examples/vers-ci.yml`](./examples/vers-ci.yml))
 - Python / pytest configuration ([`examples/vers-ci-python.toml`](./examples/vers-ci-python.toml))
+
+## License
+
+[MIT](./LICENSE)
 
 ---
 

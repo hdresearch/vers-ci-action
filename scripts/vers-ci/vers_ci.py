@@ -637,6 +637,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             "set [test].pattern in vers-ci.toml to customize",
             flush=True,
         )
+    elif not args.file and not args.file_list and len(cfg.test.patterns) > 1:
+        for pat in cfg.test.patterns:
+            if not select(tree, [pat]):
+                print(f"[run] Warning: test pattern {pat!r} matched 0 files", file=sys.stderr, flush=True)
 
     key_info = _cache_key_from_args(args, tree, cfg)
     base_name = _base_prefix(cfg.project) + key_info["cache_key"]

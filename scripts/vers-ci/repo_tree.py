@@ -58,6 +58,7 @@ def tree_digest(tree: Tree) -> str:
 
 
 def _glob_regex(pattern: str) -> str:
+    pattern = re.sub(r"(^|/)(\./)+", r"\1", pattern)
     out = ""
     i = 0
     while i < len(pattern):
@@ -73,6 +74,31 @@ def _glob_regex(pattern: str) -> str:
         elif pattern[i] == "?":
             out += "[^/]"
             i += 1
+        elif pattern[i] == "[":
+            j = i + 1
+            if j < len(pattern) and pattern[j] in ("!", "^"):
+                j += 1
+            if j < len(pattern) and pattern[j] == "]":
+                j += 1
+            while j < len(pattern) and pattern[j] != "]":
+                j += 1
+            if j >= len(pattern):
+                out += r"\["
+                i += 1
+            else:
+                stuff = pattern[i + 1 : j]
+                negated = False
+                if stuff.startswith(("!", "^")):
+                    negated = True
+                    stuff = stuff[1:]
+                stuff = stuff.replace("\\", r"\\").replace("[", r"\[").replace("]", r"\]")
+                if stuff.startswith("^"):
+                    stuff = "\\" + stuff
+                if negated:
+                    out += f"(?!/)[^{stuff}]"
+                else:
+                    out += f"(?!/)[{stuff}]"
+                i = j + 1
         else:
             out += re.escape(pattern[i])
             i += 1

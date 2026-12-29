@@ -457,6 +457,43 @@ cleanup_pr = true
         self.assertEqual(report["summary"]["files_passed"], 1)
         self.assertEqual(report["summary"]["files_failed"], 3)
 
+    def test_explicit_patterns_support_leading_dotslash_brackets_and_warn_unmatched(self) -> None:
+        (self.repo / "tests" / "test_alpha.py").unlink()
+        (self.repo / "tests" / "test_beta.py").unlink()
+        write(self.repo, "tests/test_1.py", "print('tests/test_1.py::test_1 PASSED')\n")
+        write(self.repo, "tests/test_2.py", "print('tests/test_2.py::test_2 PASSED')\n")
+        write(self.repo, "tests/test_a.py", "print('tests/test_a.py::test_a PASSED')\n")
+        write(self.repo, "tests/test_b.py", "print('tests/test_b.py::test_b PASSED')\n")
+        write(
+            self.repo,
+            "vers-ci.toml",
+            'project = "pydemo"\n'
+            'template = "python"\n'
+            '[base]\n'
+            'cache_globs = ["requirements.txt"]\n'
+            'setup_cmd = "true"\n'
+            '[test]\n'
+            'pattern = ["./tests/test_[0-9].py", "tests/test_[a].py", "tests/test_[!12ab].py"]\n'
+            'command = "python3 {file}"\n',
+        )
+        json_path = self.tmp / "bracket_dotslash.json"
+        code, out = self.cli("run", "--json-out", str(json_path))
+        self.assertEqual(code, 0, out)
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        discovered = sorted(r["file"] for r in report["results"])
+        self.assertEqual(discovered, ["tests/test_1.py", "tests/test_2.py", "tests/test_a.py"])
+        self.assertIn("matched 0 files", out)
+
+        # Verify repo_tree.select handles negated classes without matching '/', plus unclosed '['.
+        tree = {
+            "tests/test_a.py": "f:1",
+            "tests/test_b.py": "f:2",
+            "tests/test_sub/x.py": "f:3",
+            "tests/test_[raw.py": "f:4",
+        }
+        self.assertEqual(sorted(select(tree, ["./tests/test_[!a].py"])), ["tests/test_b.py"])
+        self.assertEqual(sorted(select(tree, ["tests/test_[raw.py"])), ["tests/test_[raw.py"])
+
     def test_daemon_update_rolls_base_cache_key(self) -> None:
         code, out = self.cli("build-base")
         self.assertEqual(code, 0, out)

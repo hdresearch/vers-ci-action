@@ -1,0 +1,47 @@
+# Example `vers-ci.toml` for a Python / pytest repository on multi-tenant Burst.
+# Copy to `<repo>/vers-ci.toml` and call `uses: hdresearch/vers-ci-action@v1`
+# from GitHub Actions — zero vendored scripts and zero custom rootfs builds required.
+
+project = "my-python-service"
+template = "python"
+preset = "generic"
+
+[base]
+# Changes to any matching file invalidate the warm-RAM base snapshot cache key.
+cache_globs = [
+  "pyproject.toml",
+  "requirements*.txt",
+  "uv.lock",
+  "migrations/**/*",
+]
+# Runs once on `main` (`mode: build-base`) before snapshotting warm RAM + tmpfs state.
+setup_cmd = "python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt"
+
+[pr]
+# Optional step run in the PR staging sandbox before taking the chained PR snapshot.
+prep_cmd = ".venv/bin/python scripts/generate_schema.py"
+# Skip `prep_cmd` completely when a PR does not touch any matching files.
+prep_watch_globs = ["schema/**/*", "migrations/**/*"]
+
+[pr.env]
+PYTHONDONTWRITEBYTECODE = "1"
+APP_ENV = "test"
+
+[test]
+pattern = "tests/**/test_*.py"
+# `{file}` is substituted without shell injection (executed 1-file-per-isolated-KVM-VM).
+command = ".venv/bin/pytest -v {file}"
+concurrency = 16
+timeout_secs = 120
+junit_format = "pytest"
+
+[sandbox]
+# Optional per-sandbox limits for Burst / vers-vmm.
+# ram_mib = 1024
+# overlay_mb = 256
+# max_dirty_disk_mib = 256
+
+[snapshots]
+# Retain the 3 most recent base snapshots for this project and prune older ones automatically.
+keep_base = 3
+cleanup_pr = true

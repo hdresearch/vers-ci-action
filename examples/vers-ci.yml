@@ -1,0 +1,37 @@
+name: Tests (vers-ci)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  checks: write
+
+jobs:
+  build-base:
+    name: Refresh warm base snapshot
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    concurrency: vers-ci-build-base
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hdresearch/vers-ci-action@v1
+        with:
+          mode: build-base
+          vmm-url: ${{ vars.VERS_VMM_URL }}
+          api-key: ${{ secrets.VERS_API_KEY }}
+
+  test:
+    name: Run tests (1-file-per-VM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hdresearch/vers-ci-action@v1
+        with:
+          mode: run
+          vmm-url: ${{ vars.VERS_VMM_URL }}
+          api-key: ${{ secrets.VERS_API_KEY }}

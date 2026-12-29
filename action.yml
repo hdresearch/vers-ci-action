@@ -1,0 +1,229 @@
+name: vers-ci
+description: Run 1-file-per-VM CI test fan-out or build warm-RAM base snapshots via vers-vmm / Burst.
+
+inputs:
+  mode:
+    description: "Execution mode: 'run' (PR snapshot + 1-file-per-VM fan-out) or 'build-base' (main branch base snapshot)."
+    required: false
+    default: "run"
+  vmm-url:
+    description: "Base URL of the vers-vmm or Burst API endpoint (e.g. https://burst.vers.sh)."
+    required: true
+  api-key:
+    description: "API key for vers-vmm / Burst (passed via VERS_API_KEY env var; never sent to guests)."
+    required: false
+    default: ""
+  repo:
+    description: "Path to the checked-out repository."
+    required: false
+    default: "."
+  config:
+    description: "Optional path to vers-ci.toml (defaults to <repo>/vers-ci.toml when present)."
+    required: false
+    default: ""
+  project:
+    description: "Optional project name isolating base snapshots within a shared tenant."
+    required: false
+    default: ""
+  template:
+    description: "Optional Burst template name (overrides vers-ci.toml)."
+    required: false
+    default: ""
+  pattern:
+    description: "Optional test file glob pattern (overrides vers-ci.toml; newline-separated for multiple globs)."
+    required: false
+    default: ""
+  concurrency:
+    description: "Optional 1-file-per-VM concurrency (overrides vers-ci.toml)."
+    required: false
+    default: ""
+  pr-id:
+    description: "Identifier embedded in the ephemeral PR snapshot name."
+    required: false
+    default: ${{ github.event.pull_request.number || github.run_id }}
+  junit-xml:
+    description: "Output path for JUnit XML results (used in 'run' mode)."
+    required: false
+    default: "test-results/vers-ci-junit.xml"
+  metrics-json:
+    description: "Output path for JSON metrics / snapshot metadata."
+    required: false
+    default: "test-results/vers-ci-metrics.json"
+  publish-junit:
+    description: "Publish JUnit test annotations via dorny/test-reporter in 'run' mode."
+    required: false
+    default: "true"
+  upload-artifacts:
+    description: "Upload JUnit XML and metrics JSON as GitHub Actions artifacts in 'run' mode."
+    required: false
+    default: "true"
+  extra-args:
+    description: "Optional extra CLI arguments passed to vers_ci.py (parsed with shlex.split, not shell-evaluated)."
+    required: false
+    default: ""
+
+outputs:
+  snapshot-id:
+    description: "Base snapshot ID ('build-base' mode) or PR snapshot ID ('run' mode)."
+    value: ${{ steps.vers-ci.outputs.snapshot-id }}
+  junit-xml:
+    description: "Path to the generated JUnit XML report (if created)."
+    value: ${{ steps.vers-ci.outputs.junit-xml }}
+  metrics-json:
+    description: "Path to the generated metrics / snapshot metadata JSON file (if created)."
+    value: ${{ steps.vers-ci.outputs.metrics-json }}
+  passed:
+    description: "Number of passing test files ('run' mode)."
+    value: ${{ steps.vers-ci.outputs.passed }}
+  failed:
+    description: "Number of failed/errored test files ('run' mode)."
+    value: ${{ steps.vers-ci.outputs.failed }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run vers-ci
+      id: vers-ci
+      shell: bash
+      env:
+        VERS_CI_ACTION_PATH: ${{ github.action_path }}
+        VERS_VMM_URL: ${{ inputs.vmm-url }}
+        VERS_API_KEY: ${{ inputs.api-key }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_TEMPLATE: ${{ inputs.template }}
+        INPUT_PATTERN: ${{ inputs.pattern }}
+        INPUT_CONCURRENCY: ${{ inputs.concurrency }}
+        INPUT_PR_ID: ${{ inputs.pr-id || github.event.pull_request.number || github.run_id }}
+        INPUT_JUNIT_XML: ${{ inputs.junit-xml }}
+        INPUT_METRICS_JSON: ${{ inputs.metrics-json }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+      run: |
+        python3 - <<'PY'
+        import json
+        import os
+        import pathlib
+        import re
+        import shlex
+        import subprocess
+        import sys
+
+        mode = os.environ.get("INPUT_MODE", "run").strip()
+        if mode not in ("run", "build-base"):
+            print(f"ERROR: Unsupported mode {mode!r}; expected 'run' or 'build-base'", file=sys.stderr)
+            raise SystemExit(2)
+
+        action_path = pathlib.Path(os.environ["VERS_CI_ACTION_PATH"]).resolve()
+        candidates = [
+            action_path / "scripts" / "vers-ci" / "vers_ci.py",
+            action_path / ".." / ".." / "scripts" / "vers-ci" / "vers_ci.py",
+        ]
+        script = next((p.resolve() for p in candidates if p.is_file()), candidates[-1].resolve())
+        if not script.is_file():
+            print(f"ERROR: vers_ci.py not found at {script}", file=sys.stderr)
+            raise SystemExit(2)
+
+        repo = os.environ.get("INPUT_REPO", ".").strip() or "."
+        vmm_url = os.environ.get("VERS_VMM_URL", "").strip()
+        config = os.environ.get("INPUT_CONFIG", "").strip()
+        project = os.environ.get("INPUT_PROJECT", "").strip()
+        template = os.environ.get("INPUT_TEMPLATE", "").strip()
+        pattern_raw = os.environ.get("INPUT_PATTERN", "")
+        concurrency = os.environ.get("INPUT_CONCURRENCY", "").strip()
+        pr_id = os.environ.get("INPUT_PR_ID", "").strip() or "local"
+        junit_xml = os.environ.get("INPUT_JUNIT_XML", "").strip()
+        metrics_json = os.environ.get("INPUT_METRICS_JSON", "").strip()
+        extra_args = os.environ.get("INPUT_EXTRA_ARGS", "").strip()
+
+        argv = [sys.executable, str(script), mode, "--repo", repo, "--vmm-url", vmm_url]
+        if config:
+            argv.extend(["--config", config])
+        if project:
+            argv.extend(["--project", project])
+        if template:
+            argv.extend(["--template", template])
+
+        if mode == "build-base":
+            if metrics_json:
+                argv.extend(["--out", metrics_json])
+        else:
+            argv.extend(["--pr-id", pr_id])
+            for line in pattern_raw.splitlines():
+                pat = line.strip()
+                if pat:
+                    argv.extend(["--pattern", pat])
+            if concurrency:
+                argv.extend(["--concurrency", concurrency])
+            if junit_xml:
+                argv.extend(["--junit-xml", junit_xml])
+            if metrics_json:
+                argv.extend(["--json-out", metrics_json])
+
+        if extra_args:
+            argv.extend(shlex.split(extra_args))
+
+        # VERS_API_KEY is inherited via environment (never placed in argv).
+        proc = subprocess.run(argv, check=False)
+
+        snapshot_id = ""
+        passed = ""
+        failed = ""
+        out_junit = junit_xml if (mode == "run" and junit_xml and pathlib.Path(junit_xml).is_file()) else ""
+        out_metrics = metrics_json if (metrics_json and pathlib.Path(metrics_json).is_file()) else ""
+
+        if out_metrics:
+            try:
+                data = json.loads(pathlib.Path(out_metrics).read_text(encoding="utf-8"))
+                if mode == "build-base":
+                    snapshot_id = str(data.get("snapshot_id") or "")
+                else:
+                    pr_snap = data.get("pr_snapshot") or {}
+                    snapshot_id = str(pr_snap.get("snapshot_id") or "")
+                    summary = data.get("summary") or {}
+                    passed = str(summary.get("files_passed", ""))
+                    failed = str(
+                        int(summary.get("files_failed", 0)) + int(summary.get("files_errored", 0))
+                    )
+            except Exception as exc:
+                print(f"WARNING: failed to parse {out_metrics}: {exc}", file=sys.stderr)
+
+        safe_proj = re.sub(r"[^A-Za-z0-9_.-]+", "-", project or "default").strip("-") or "default"
+        safe_pr = re.sub(r"[^A-Za-z0-9_.-]+", "-", pr_id).strip("-") or "run"
+        artifact_name = f"vers-ci-results-{safe_proj}-{safe_pr}"
+
+        gh_output = os.environ.get("GITHUB_OUTPUT")
+        if gh_output:
+            def _clean(v: str) -> str:
+                return v.replace("\r", "").replace("\n", "")
+
+            with open(gh_output, "a", encoding="utf-8") as fh:
+                fh.write(f"snapshot-id={_clean(snapshot_id)}\n")
+                fh.write(f"junit-xml={_clean(out_junit)}\n")
+                fh.write(f"metrics-json={_clean(out_metrics)}\n")
+                fh.write(f"passed={_clean(passed)}\n")
+                fh.write(f"failed={_clean(failed)}\n")
+                fh.write(f"artifact-name={_clean(artifact_name)}\n")
+
+        raise SystemExit(proc.returncode)
+        PY
+
+    - name: Publish JUnit test annotations
+      if: always() && inputs.mode == 'run' && inputs.publish-junit == 'true' && steps.vers-ci.outputs.junit-xml != ''
+      uses: dorny/test-reporter@v1
+      with:
+        name: vers-ci Test Results
+        path: ${{ steps.vers-ci.outputs.junit-xml }}
+        reporter: java-junit
+        fail-on-error: false
+
+    - name: Upload JUnit XML & latency metrics
+      if: always() && inputs.mode == 'run' && inputs.upload-artifacts == 'true' && (steps.vers-ci.outputs.junit-xml != '' || steps.vers-ci.outputs.metrics-json != '')
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.vers-ci.outputs.artifact-name }}
+        path: |
+          ${{ steps.vers-ci.outputs.junit-xml }}
+          ${{ steps.vers-ci.outputs.metrics-json }}
+        if-no-files-found: ignore

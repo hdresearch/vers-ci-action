@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""Unit tests for vers-ci-action (generic runner, config, guest daemon, JUnit XML, action.yml)."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from unittest import mock
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import config as vers_ci_config
+import vers_ci
+from guest_daemon import (
+    GuestDaemonState,
+    build_test_command,
+    make_handler,
+    parse_bun_test_output,
+    parse_generic_output,
+    parse_pytest_output,
+    parse_test_output,
+)
+from junit import format_markdown_summary, summarize_latencies, write_junit_xml
+from repo_tree import apply_changes, checkout_tree, read_tree, select, write_bundle
+from vmm_client import VmmClient, VmmError
+
+
+def write(root: pathlib.Path, rel: str, content: str | bytes) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+
+
+def git(repo: pathlib.Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+class FakeVmm:
+    """In-memory stand-in for vers-vmm / Burst HTTP API backed by real GuestDaemonState."""
+
+    def __init__(self, tmp: pathlib.Path) -> None:
+        self.tmp = tmp
+        self.next_id = 0
+        self.snapshots: dict[str, dict[str, Any]] = {}
+        self.sandboxes: dict[str, tuple[ThreadingHTTPServer, GuestDaemonState, threading.Thread]] = {}
+        self.create_calls: list[dict[str, Any]] = []
+        self.api_key = "secret-key"
+
+    def create_sandbox(
+        self,
+        *,
+        snapshot: str | None = None,
+        template: str | None = None,
+        ram_mib: int | None = None,
+        overlay_mb: int | None = None,
+        max_dirty_disk_mib: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        self.create_calls.append(
+            {
+                "snapshot": snapshot,
+                "template": template,
+                "ram_mib": ram_mib,
+                "overlay_mb": overlay_mb,
+                "max_dirty_disk_mib": max_dirty_disk_mib,
+                **kwargs,
+            }
+        )
+        self.next_id += 1
+        sbx_id = f"sbx-{self.next_id}"
+        sbx_dir = self.tmp / sbx_id
+        repo_dir = sbx_dir / "repo"
+        if snapshot is not None:
+            if snapshot not in self.snapshots:
+                raise VmmError("not found", status=404)
+            snap = self.snapshots[snapshot]
+            shutil.copytree(snap["repo"], repo_dir, symlinks=True)
+            guest = GuestDaemonState(repo_root=str(repo_dir), upload_path=str(sbx_dir / "upload.bin"))
+            guest.paths = list(snap["guest_state"]["paths"])
+            guest.keys = dict(snap["guest_state"]["keys"])
+            guest.synced_tree = snap["guest_state"]["synced_tree"]
+        else:
+            repo_dir.mkdir(parents=True)
+            guest = GuestDaemonState(repo_root=str(repo_dir), upload_path=str(sbx_dir / "upload.bin"))
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(guest))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.sandboxes[sbx_id] = (server, guest, thread)
+        return {
+            "id": sbx_id,
+            "clone_us": 400,
+            "ports": {"8080": f"http://127.0.0.1:{server.server_port}"},
+        }
+
+    def sandbox_port_url(self, sbx: dict[str, Any], port: int) -> str:
+        return str(sbx["ports"][str(port)])
+
+    def wait_for_guest(self, port_url: str, *, timeout: float = 60.0) -> None:
+        VmmClient("http://127.0.0.1:1").wait_for_guest(port_url, timeout=timeout)
+
+    def guest_request_json(
+        self, port_url: str, method: str, path: str, body: Any = None, *, timeout: float = 60.0
+    ) -> tuple[int, Any]:
+        return VmmClient("http://127.0.0.1:1", api_key=self.api_key).guest_request_json(
+            port_url, method, path, body, timeout=timeout
+        )
+
+    def find_snapshot_by_name(self, name: str) -> dict[str, Any] | None:
+        for snap in self.snapshots.values():
+            if snap["name"] == name and snap.get("state") != "unavailable":
+                return snap
+        return None
+
+    def _stop(self, sandbox_id: str) -> GuestDaemonState:
+        server, guest, _ = self.sandboxes.pop(sandbox_id)
+        server.shutdown()
+        server.server_close()
+        return guest
+
+    def snapshot_sandbox(self, sandbox_id: str, *, name: str | None = None, **_: Any) -> dict[str, Any]:
+        guest = self._stop(sandbox_id)
+        snap_id = f"snap-{sandbox_id}"
+        for existing in self.snapshots.values():
+            existing["age_secs"] = existing.get("age_secs", 0) + 10
+        self.snapshots[snap_id] = {
+            "id": snap_id,
+            "name": name,
+            "age_secs": 0,
+            "repo": pathlib.Path(guest.repo_root),
+            "guest_state": {
+                "paths": guest.paths,
+                "keys": guest.keys,
+                "synced_tree": guest.synced_tree,
+            },
+        }
+        return self.snapshots[snap_id]
+
+    def list_snapshots(self) -> list[dict[str, Any]]:
+        return list(self.snapshots.values())
+
+    def delete_snapshot(self, snap_id: str) -> None:
+        self.snapshots.pop(snap_id, None)
+
+    def delete_sandbox(self, sandbox_id: str) -> None:
+        self._stop(sandbox_id)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_minimal_two_line_shorthand_infers_patterns_and_lockfiles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "my_service"
+            repo.mkdir()
+            write(
+                repo,
+                "vers-ci.toml",
+                'setup = "python3 -m pip install -r requirements.txt"\n'
+                'test = "pytest -q {file}"\n',
+            )
+            cfg = vers_ci_config.load_config(repo)
+            self.assertEqual(cfg.project, "my_service")
+            self.assertEqual(cfg.base.setup_cmd, "python3 -m pip install -r requirements.txt")
+            self.assertEqual(cfg.test.command, "pytest -q {file}")
+            self.assertEqual(cfg.test.patterns, ["tests/**/test_*.py", "test/**/test_*.py"])
+            self.assertIn("requirements*.txt", cfg.base.cache_globs)
+            self.assertIn("bun.lock", cfg.base.cache_globs)
+
+            write(repo, "vers-ci.toml", 'setup = "echo a"\n[base]\nsetup_cmd = "echo b"\n')
+            with self.assertRaises(vers_ci_config.ConfigError):
+                vers_ci_config.load_config(repo)
+
+    def test_example_python_toml_and_cli_overrides(self) -> None:
+        ex = SCRIPT_DIR.parent.parent / "examples" / "vers-ci-python.toml"
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = vers_ci_config.load_config(pathlib.Path(tmp), ex)
+            self.assertEqual(cfg.project, "my-python-service")
+            self.assertEqual(cfg.template, "python")
+            self.assertEqual(cfg.test.concurrency, 16)
+            self.assertEqual(cfg.snapshots.keep_base, 3)
+
+            args = vers_ci.build_parser().parse_args(
+                ["run", "--repo", tmp, "--config", str(ex), "--template", "node", "--concurrency", "4"]
+            )
+            eff = vers_ci_config.apply_cli_overrides(cfg, args)
+            self.assertEqual(eff.template, "node")
+            self.assertEqual(eff.test.concurrency, 4)
+
+    def test_forbids_vers_api_key_in_guest_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            write(repo, "vers-ci.toml", '[pr.env]\nVERS_API_KEY = "nope"\n')
+            with self.assertRaises(vers_ci_config.ConfigError):
+                vers_ci_config.load_config(repo)
+
+
+class GenericRunnerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name)
+        self.repo = self.tmp / "pyrepo"
+        write(self.repo, ".gitignore", ".base_marker\n.prep_marker\n.venv_pkgs/\n__pycache__/\n")
+        write(self.repo, "requirements.txt", "v1\n")
+        write(self.repo, "schema/model.txt", "s1\n")
+        write(
+            self.repo,
+            "vers-ci.toml",
+            """
+project = "pydemo"
+template = "python"
+
+[base]
+cache_globs = ["requirements.txt"]
+setup_cmd = "cp requirements.txt .base_marker"
+
+[pr]
+prep_cmd = "cp schema/model.txt .prep_marker"
+prep_watch_globs = ["schema/**"]
+
+[pr.env]
+MY_TEST_ENV = "hello-vers"
+
+[test]
+pattern = "tests/**/test_*.py"
+command = "python3 {file}"
+concurrency = 2
+
+[sandbox]
+overlay_mb = 256
+max_dirty_disk_mib = 128
+
+[snapshots]
+keep_base = 2
+cleanup_pr = true
+""",
+        )
+        write(
+            self.repo,
+            "tests/test_alpha.py",
+            "import os, pathlib\n"
+            "assert pathlib.Path('.base_marker').read_text().strip() == 'v1'\n"
+            "assert os.environ.get('MY_TEST_ENV') == 'hello-vers'\n"
+            "assert 'VERS_API_KEY' not in os.environ\n"
+            "print('tests/test_alpha.py::test_ok PASSED')\n"
+            "print('1 passed in 0.01s')\n",
+        )
+        write(
+            self.repo,
+            "tests/test_beta.py",
+            "import pathlib\n"
+            "assert pathlib.Path('.prep_marker').read_text().strip() == 's1'\n"
+            "print('tests/test_beta.py::test_prep_from_base PASSED')\n"
+            "print('1 passed in 0.01s')\n",
+        )
+        git(self.repo, "init")
+        git(self.repo, "config", "user.email", "test@example.com")
+        git(self.repo, "config", "user.name", "Test")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-m", "initial")
+
+        self.vmm = FakeVmm(self.tmp / "vmm")
+
+    def cli(self, *argv: str) -> tuple[int, str]:
+        args = vers_ci.build_parser().parse_args([argv[0], "--repo", str(self.repo), *argv[1:]])
+        out = io.StringIO()
+        with (
+            mock.patch.object(vers_ci, "VmmClient", return_value=self.vmm),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(out),
+        ):
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+            return args.func(args), out.getvalue()
+
+    def test_build_base_and_pr_prep_watch_globs(self) -> None:
+        code, out = self.cli("build-base")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.vmm.create_calls[0]["template"], "python")
+        self.assertEqual(self.vmm.create_calls[0]["overlay_mb"], 256)
+        self.assertEqual(self.vmm.create_calls[0]["max_dirty_disk_mib"], 128)
+        base_id = next(iter(self.vmm.snapshots))
+
+        # Untouched schema/** -> PR skips prep_cmd AND still has .prep_marker == 's1' from base!
+        junit_path = self.tmp / "out" / "junit.xml"
+        json_path = self.tmp / "out" / "metrics.json"
+        code, out = self.cli("run", "--junit-xml", str(junit_path), "--json-out", str(json_path))
+        self.assertEqual(code, 0, out)
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["base_snapshot_id"], base_id)
+        self.assertEqual(report["pr_snapshot"]["sync"]["steps"], [])
+        self.assertEqual(report["summary"]["files_passed"], 2)
+        self.assertNotIn(report["pr_snapshot"]["snapshot_id"], self.vmm.snapshots)
+
+        root = ET.fromstring(junit_path.read_text(encoding="utf-8"))
+        self.assertEqual(root.attrib["tests"], "2")
+        self.assertEqual(root.attrib["failures"], "0")
+
+        # Modifying schema/model.txt -> prep_cmd MUST re-run!
+        write(self.repo, "schema/model.txt", "s2\n")
+        write(
+            self.repo,
+            "tests/test_beta.py",
+            "import pathlib\n"
+            "assert pathlib.Path('.prep_marker').read_text().strip() == 's2'\n"
+            "print('tests/test_beta.py::test_prep PASSED')\n",
+        )
+        code, out = self.cli("run", "--json-out", str(json_path))
+        self.assertEqual(code, 0, out)
+        report2 = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertEqual(report2["pr_snapshot"]["sync"]["steps"], ["prep"])
+
+    def test_cold_pr_without_base_runs_setup_and_prep(self) -> None:
+        json_path = self.tmp / "cold.json"
+        code, out = self.cli("run", "--json-out", str(json_path))
+        self.assertEqual(code, 0, out)
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertIsNone(report["base_snapshot_id"])
+        self.assertEqual(report["pr_snapshot"]["sync"]["steps"], ["setup", "prep"])
+
+    def test_dropped_package_starts_clean_and_fails(self) -> None:
+        (self.repo / "tests" / "test_beta.py").unlink()
+        write(self.repo, "requirements.txt", "pkg_a\npkg_b\n")
+        write(
+            self.repo,
+            "vers-ci.toml",
+            'project = "pydemo"\n'
+            'template = "python"\n'
+            'setup = "mkdir -p .venv_pkgs && while read -r p; do [ -n \\"$p\\" ] && touch \\".venv_pkgs/$p\\"; done < requirements.txt"\n'
+            'test = "python3 {file}"\n',
+        )
+        write(
+            self.repo,
+            "tests/test_alpha.py",
+            "import pathlib, sys\n"
+            "if not pathlib.Path('.venv_pkgs/pkg_b').exists():\n"
+            "    print('FAILED tests/test_alpha.py::test_needs_b - ModuleNotFoundError: pkg_b')\n"
+            "    sys.exit(1)\n"
+            "print('tests/test_alpha.py::test_needs_b PASSED')\n",
+        )
+        code, out = self.cli("build-base")
+        self.assertEqual(code, 0, out)
+        code, out = self.cli("run")
+        self.assertEqual(code, 0, out)
+
+        # Dropping pkg_b must start clean and FAIL (not falsely pass on main's old .venv_pkgs).
+        write(self.repo, "requirements.txt", "pkg_a\n")
+        json_path = self.tmp / "dropped.json"
+        code, out = self.cli("run", "--json-out", str(json_path))
+        self.assertEqual(code, 1, out)
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertIsNone(report["base_snapshot_id"])
+        self.assertEqual(report["summary"]["files_failed"], 1)
+
+    def test_template_switch_does_not_reuse_old_base(self) -> None:
+        code, out = self.cli("build-base")
+        self.assertEqual(code, 0, out)
+        toml_text = (self.repo / "vers-ci.toml").read_text(encoding="utf-8")
+        write(self.repo, "vers-ci.toml", toml_text.replace('template = "python"', 'template = "node"'))
+        before = len(self.vmm.create_calls)
+        json_path = self.tmp / "switch.json"
+        code, out = self.cli("run", "--json-out", str(json_path))
+        self.assertEqual(code, 0, out)
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertIsNone(report["base_snapshot_id"])
+        self.assertEqual(self.vmm.create_calls[before]["template"], "node")
+        self.assertIsNone(self.vmm.create_calls[before]["snapshot"])
+
+    def test_keep_base_prunes_older_snapshots_per_project(self) -> None:
+        code, out = self.cli("build-base", "--project", "other-proj")
+        self.assertEqual(code, 0, out)
+        built: list[str] = []
+        for idx in range(4):
+            write(self.repo, "requirements.txt", f"v{idx}\n")
+            out_file = self.tmp / f"b{idx}.json"
+            code, out = self.cli("build-base", "--out", str(out_file))
+            self.assertEqual(code, 0, out)
+            built.append(json.loads(out_file.read_text())["snapshot_id"])
+        pydemo_bases = [s["id"] for s in self.vmm.snapshots.values() if s["name"].startswith("vers-ci-base-pydemo-")]
+        other_bases = [s["id"] for s in self.vmm.snapshots.values() if s["name"].startswith("vers-ci-base-other-proj-")]
+        self.assertEqual(len(other_bases), 1)
+        self.assertEqual(set(pydemo_bases), set(built[-2:]))
+
+
+class SecurityAndParsersTests(unittest.TestCase):
+    def test_file_placeholder_prevents_shell_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            pwn = t / "pwned"
+            evil = f"tests/test_$(touch {pwn});echo_hi.py"
+            write(t, evil, "print('safe')\n")
+            argv, env = build_test_command("python3 {file}", evil)
+            self.assertEqual(argv, ["python3", evil])
+            self.assertEqual(env, {})
+            subprocess.run(argv, cwd=t, check=True, capture_output=True)
+            self.assertFalse(pwn.exists())
+
+            argv2, env2 = build_test_command("FOO=1 python3 {file} | cat", evil)
+            self.assertEqual(env2, {"VERS_CI_TEST_FILE": evil})
+            subprocess.run(argv2, cwd=t, env={**os.environ, **env2}, check=True, capture_output=True)
+            self.assertFalse(pwn.exists())
+
+            with self.assertRaises(ValueError):
+                build_test_command("pytest {file}", "../escape.py")
+
+    def test_api_key_never_sent_to_guest(self) -> None:
+        seen: list[dict[str, str]] = []
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen.append({k.lower(): v for k, v in self.headers.items()})
+                raw = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_: Any) -> None:
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            c = VmmClient(f"http://127.0.0.1:{srv.server_port}", api_key="top-secret")
+            status, _ = c.guest_request_json(f"http://127.0.0.1:{srv.server_port}", "GET", "/health")
+            self.assertEqual(status, 200)
+            self.assertNotIn("authorization", seen[0])
+            self.assertNotIn("x-api-key", seen[0])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_output_parsers_and_junit_xml(self) -> None:
+        pq = "..F\nFAILED tests/test_x.py::test_bad - AssertionError: nope\n1 failed, 2 passed in 0.05s\n"
+        p = parse_test_output(pq, "", exit_code=1, fmt="auto", file_path="tests/test_x.py")
+        self.assertEqual((p["tests_passed"], p["tests_failed"]), (2, 1))
+        b = parse_bun_test_output("(pass) ok [1.2ms]\n 1 pass\n", "")
+        self.assertEqual(b["tests_passed"], 1)
+        g = parse_generic_output("", "boom", exit_code=1)
+        self.assertEqual(g["tests_failed"], 1)
+        self.assertIn("p50", summarize_latencies([1.0, 2.0, 3.0]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            j = pathlib.Path(tmp) / "out.xml"
+            write_junit_xml(
+                j,
+                suite_name="demo",
+                results=[{"file": "tests/test_x.py", "ok": False, "exit_code": 1, "cases": p["cases"], "stdout": pq, "stderr": "", "guest_test_ms": 50.0}],
+                total_wall_s=0.1,
+            )
+            root = ET.fromstring(j.read_text(encoding="utf-8"))
+            self.assertEqual(root.attrib["failures"], "1")
+
+    def test_repo_tree_rejects_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            with self.assertRaises(ValueError):
+                apply_changes(root, b"", ["../outside"])
+
+    def test_composite_action_yml_works_at_repo_root(self) -> None:
+        action_file = SCRIPT_DIR.parent.parent / "action.yml"
+        self.assertTrue(action_file.is_file())
+        text = action_file.read_text(encoding="utf-8")
+        run_block = text.split("run: |", 1)[1].split("- name: Publish JUnit", 1)[0]
+        self.assertNotIn("${{", run_block)
+        self.assertNotIn("--api-key", run_block)
+
+        py_src = run_block.split("python3 - <<'PY'\n", 1)[1].split("\n        PY", 1)[0]
+        dedented = "\n".join(line[8:] if line.startswith("        ") else line for line in py_src.splitlines())
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = pathlib.Path(tmp)
+            stub = troot / "scripts" / "vers-ci"
+            stub.mkdir(parents=True)
+            (stub / "vers_ci.py").write_text(
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--json-out' in args:\n"
+                "    p = pathlib.Path(args[args.index('--json-out') + 1])\n"
+                "    p.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    p.write_text(json.dumps({'pr_snapshot': {'snapshot_id': 'snap_1'}, 'summary': {'files_passed': 2, 'files_failed': 0, 'files_errored': 0}}))\n",
+                encoding="utf-8",
+            )
+            gh_out = troot / "gh_out.txt"
+            proc = subprocess.run(
+                [sys.executable, "-c", dedented],
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "VERS_CI_ACTION_PATH": str(troot),
+                    "VERS_VMM_URL": "https://burst.vers.sh",
+                    "VERS_API_KEY": "tok",
+                    "INPUT_MODE": "run",
+                    "INPUT_REPO": ".",
+                    "INPUT_PR_ID": "9",
+                    "INPUT_JUNIT_XML": str(troot / "j.xml"),
+                    "INPUT_METRICS_JSON": str(troot / "m.json"),
+                    "GITHUB_OUTPUT": str(gh_out),
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("snapshot-id=snap_1", gh_out.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

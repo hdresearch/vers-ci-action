@@ -73,7 +73,6 @@ class FakeVmm:
         *,
         snapshot: str | None = None,
         template: str | None = None,
-        ram_mib: int | None = None,
         overlay_mb: int | None = None,
         max_dirty_disk_mib: int | None = None,
         **kwargs: Any,
@@ -82,7 +81,6 @@ class FakeVmm:
             {
                 "snapshot": snapshot,
                 "template": template,
-                "ram_mib": ram_mib,
                 "overlay_mb": overlay_mb,
                 "max_dirty_disk_mib": max_dirty_disk_mib,
                 **kwargs,
@@ -221,6 +219,14 @@ class ConfigTests(unittest.TestCase):
             write(repo, "vers-ci.toml", '[pr.env]\nVERS_API_KEY = "nope"\n')
             with self.assertRaises(vers_ci_config.ConfigError):
                 vers_ci_config.load_config(repo)
+
+    def test_rejects_unsupported_sandbox_ram_mib(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            write(repo, "vers-ci.toml", "[sandbox]\nram_mib = 2048\n")
+            with self.assertRaises(vers_ci_config.ConfigError) as ctx:
+                vers_ci_config.load_config(repo)
+            self.assertIn("--ram-mib", str(ctx.exception))
 
 
 class GenericRunnerTests(unittest.TestCase):

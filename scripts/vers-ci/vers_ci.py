@@ -342,7 +342,6 @@ def snapshot_synced_guest(
     if sbx is None:
         sbx = start(
             template=cfg.template,
-            ram_mib=cfg.sandbox.ram_mib,
             overlay_mb=cfg.sandbox.overlay_mb,
             command=build_generic_daemon_command(guest_port),
         )
@@ -804,7 +803,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_base.add_argument("--api-key", default=os.environ.get("VERS_API_KEY", ""))
     p_base.add_argument("--template", default=None)
     p_base.add_argument("--guest-port", type=int, default=None)
-    p_base.add_argument("--ram-mib", type=int, default=None)
     p_base.add_argument("--overlay-mb", type=int, default=None)
     p_base.add_argument("--max-dirty-disk-mib", type=int, default=None)
     p_base.add_argument("--cache-glob", action="append")
@@ -841,7 +839,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--max-files", type=int, default=None)
     p_run.add_argument("-c", "--concurrency", type=int, default=None)
     p_run.add_argument("--guest-port", type=int, default=None)
-    p_run.add_argument("--ram-mib", type=int, default=None)
     p_run.add_argument("--overlay-mb", type=int, default=None)
     p_run.add_argument("--max-dirty-disk-mib", type=int, default=None)
     p_run.add_argument("--vm-timeout-secs", type=int, default=None)

@@ -41,7 +41,7 @@ _TEST_KEYS = {
     "junit_format",
     "suite_name",
 }
-_SANDBOX_KEYS = {"ram_mib", "overlay_mb", "max_dirty_disk_mib", "guest_port", "prepare_timeout_secs"}
+_SANDBOX_KEYS = {"overlay_mb", "max_dirty_disk_mib", "guest_port", "prepare_timeout_secs"}
 _SNAPSHOTS_KEYS = {"keep_base", "cleanup_pr"}
 
 
@@ -77,7 +77,6 @@ class TestConfig:
 
 @dataclasses.dataclass
 class SandboxConfig:
-    ram_mib: int | None = None
     overlay_mb: int | None = None
     max_dirty_disk_mib: int | None = None
     guest_port: int = 8080
@@ -330,9 +329,13 @@ def load_config(repo_dir: pathlib.Path, config_path: str | pathlib.Path | None =
     )
 
     sbx_tbl = _as_table(raw, "sandbox")
+    if "ram_mib" in sbx_tbl:
+        raise ConfigError(
+            "sandbox.ram_mib is not supported by vers-vmm POST /v1/sandboxes; "
+            "configure guest RAM on the host with --ram-mib"
+        )
     _check_keys("[sandbox]", sbx_tbl, _SANDBOX_KEYS)
     sandbox_cfg = SandboxConfig(
-        ram_mib=_as_pos_int(sbx_tbl, "ram_mib", "sandbox.ram_mib", None),
         overlay_mb=_as_pos_int(sbx_tbl, "overlay_mb", "sandbox.overlay_mb", None),
         max_dirty_disk_mib=_as_pos_int(sbx_tbl, "max_dirty_disk_mib", "sandbox.max_dirty_disk_mib", None),
         guest_port=_as_pos_int(sbx_tbl, "guest_port", "sandbox.guest_port", 8080) or 8080,
@@ -416,10 +419,6 @@ def apply_cli_overrides(cfg: VersCiConfig, args: argparse.Namespace) -> VersCiCo
     if getattr(args, "suite_name", None) is not None:
         out.test.suite_name = args.suite_name
 
-    if getattr(args, "ram_mib", None) is not None:
-        if args.ram_mib < 1:
-            raise ConfigError("--ram-mib must be >= 1")
-        out.sandbox.ram_mib = args.ram_mib
     if getattr(args, "overlay_mb", None) is not None:
         if args.overlay_mb < 1:
             raise ConfigError("--overlay-mb must be >= 1")

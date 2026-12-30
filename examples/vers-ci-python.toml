@@ -37,7 +37,6 @@ junit_format = "pytest"
 
 [sandbox]
 # Optional per-sandbox limits for Burst / vers-vmm.
-# ram_mib = 1024
 # overlay_mb = 256
 # max_dirty_disk_mib = 256
 

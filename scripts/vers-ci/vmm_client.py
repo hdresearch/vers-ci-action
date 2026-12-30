@@ -141,7 +141,6 @@ class VmmClient:
         ports: list[int] | None = None,
         network: bool = True,
         timeout_secs: int | None = None,
-        ram_mib: int | None = None,
         overlay_mb: int | None = None,
         max_dirty_disk_mib: int | None = None,
         tags: dict[str, str] | None = None,
@@ -155,8 +154,6 @@ class VmmClient:
         else:
             if template:
                 payload["template"] = template
-            if ram_mib is not None:
-                payload["ram_mib"] = ram_mib
             if overlay_mb is not None:
                 payload["overlay_mb"] = overlay_mb
         if command is not None:

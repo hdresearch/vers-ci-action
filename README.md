@@ -101,7 +101,6 @@ timeout_secs = 120
 junit_format = "pytest"
 
 [sandbox]
-# ram_mib = 1024
 # overlay_mb = 256
 # max_dirty_disk_mib = 256
 

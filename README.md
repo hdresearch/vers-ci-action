@@ -147,6 +147,7 @@ See [`examples/vers-ci-python.toml`](./examples/vers-ci-python.toml) for a comme
 
 - GitHub Actions workflow ([`examples/vers-ci.yml`](./examples/vers-ci.yml))
 - Python / pytest configuration ([`examples/vers-ci-python.toml`](./examples/vers-ci-python.toml))
+- Agent integration guide ([`AGENTS.md`](./AGENTS.md))
 
 ## License
 

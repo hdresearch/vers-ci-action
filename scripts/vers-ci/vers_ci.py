@@ -548,7 +548,11 @@ def _run_one_file_vm(
             raise VmmError(f"Guest /run failed (HTTP {status}): {error or resp}", status=status)
         guest_test_ms = float(resp.get("guest_test_ms", (time.monotonic() - t_run) * 1000.0))
 
-        ok = bool(resp.get("ok")) and int(resp["exit_code"]) == 0
+        ok = (
+            bool(resp.get("ok"))
+            and int(resp["exit_code"]) == 0
+            and int(resp.get("tests_failed", 0)) == 0
+        )
         if sbx_id and (ok or not keep_failed):
             t_del = time.monotonic()
             _delete_quietly("sandbox", client.delete_sandbox, sbx_id)
@@ -702,6 +706,17 @@ def cmd_run(args: argparse.Namespace) -> int:
                     f"cases={res['tests_passed']}p/{res['tests_failed']}f)",
                     flush=True,
                 )
+                if (
+                    res["ok"]
+                    and res["tests_passed"] == 0
+                    and res["tests_failed"] == 0
+                    and res["tests_skipped"] == 0
+                ):
+                    print(
+                        f"  [run] Warning: {res['file']} exited 0 with 0 tests executed",
+                        file=sys.stderr,
+                        flush=True,
+                    )
     finally:
         if cfg.snapshots.cleanup_pr:
             _delete_quietly("snapshot", client.delete_snapshot, pr_snapshot_id)

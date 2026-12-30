@@ -234,8 +234,6 @@ def parse_pytest_output(
             tests_skipped = sum(1 for c in cases if c["status"] == "skip")
         elif exit_code != 0:
             tests_failed = 1
-        elif file_path:
-            tests_passed = 1
 
     if cases and tests_passed > sum(1 for c in cases if c["status"] == "pass"):
         missing_pass = tests_passed - sum(1 for c in cases if c["status"] == "pass")
@@ -503,7 +501,7 @@ class GuestDaemonState:
                 command_hint=command_hint,
             )
             return {
-                "ok": proc.returncode == 0,
+                "ok": proc.returncode == 0 and parsed["tests_failed"] == 0,
                 "exit_code": proc.returncode,
                 "file": rel_file,
                 "guest_test_ms": round(guest_test_ms, 3),

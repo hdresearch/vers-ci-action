@@ -500,6 +500,36 @@ cleanup_pr = true
         self.assertEqual(sorted(select(tree, ["./tests/test_[!a].py"])), ["tests/test_b.py"])
         self.assertEqual(sorted(select(tree, ["tests/test_[raw.py"])), ["tests/test_[raw.py"])
 
+    def test_swallowed_exit_code_with_parsed_failure_still_fails(self) -> None:
+        (self.repo / "tests" / "test_beta.py").unlink()
+        write(
+            self.repo,
+            "vers-ci.toml",
+            'project = "pydemo"\n'
+            'template = "python"\n'
+            '[base]\n'
+            'cache_globs = ["requirements.txt"]\n'
+            'setup_cmd = "true"\n'
+            '[test]\n'
+            'pattern = "tests/**/test_*.py"\n'
+            'command = "python3 {file}"\n'
+            'junit_format = "pytest"\n',
+        )
+        # Simulates a wrapper script that prints a real failure but exits 0.
+        write(
+            self.repo,
+            "tests/test_alpha.py",
+            "print('FAILED tests/test_alpha.py::test_boom - AssertionError: bad')\n"
+            "print('1 failed in 0.01s')\n",
+        )
+        json_path = self.tmp / "swallowed.json"
+        code, out = self.cli("run", "--json-out", str(json_path))
+        self.assertEqual(code, 1, out)
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["summary"]["files_passed"], 0)
+        self.assertEqual(report["summary"]["files_failed"], 1)
+        self.assertEqual(report["summary"]["tests_failed"], 1)
+
     def test_daemon_update_rolls_base_cache_key(self) -> None:
         code, out = self.cli("build-base")
         self.assertEqual(code, 0, out)
@@ -655,6 +685,47 @@ class SecurityAndParsersTests(unittest.TestCase):
             )
             root = ET.fromstring(j.read_text(encoding="utf-8"))
             self.assertEqual(root.attrib["failures"], "1")
+
+            # Zero parsed tests must never fabricate a passing pytest count or green JUnit testcase.
+            empty_p = parse_pytest_output("", "", exit_code=0, file_path="tests/test_empty.py")
+            self.assertEqual(empty_p["tests_passed"], 0)
+            self.assertEqual(empty_p["tests_failed"], 0)
+            j_zero = pathlib.Path(tmp) / "zero.xml"
+            write_junit_xml(
+                j_zero,
+                suite_name="demo",
+                results=[
+                    {
+                        "file": "tests/test_empty.py",
+                        "ok": True,
+                        "exit_code": 0,
+                        "cases": [],
+                        "tests_passed": 0,
+                        "tests_failed": 0,
+                        "tests_skipped": 0,
+                        "stdout": "",
+                        "stderr": "",
+                        "guest_test_ms": 5.0,
+                    },
+                    {
+                        "file": "tests/test_skipped.py",
+                        "ok": True,
+                        "exit_code": 0,
+                        "cases": [],
+                        "tests_passed": 0,
+                        "tests_failed": 0,
+                        "tests_skipped": 2,
+                        "stdout": "",
+                        "stderr": "",
+                        "guest_test_ms": 5.0,
+                    },
+                ],
+                total_wall_s=0.1,
+            )
+            zroot = ET.fromstring(j_zero.read_text(encoding="utf-8"))
+            self.assertEqual(zroot.attrib["tests"], "1")
+            self.assertEqual(zroot.attrib["skipped"], "1")
+            self.assertEqual(zroot.attrib["failures"], "0")
 
     def test_repo_tree_rejects_traversal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

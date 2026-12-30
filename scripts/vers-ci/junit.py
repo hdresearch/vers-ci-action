@@ -131,6 +131,12 @@ def write_junit_xml(
                 )
                 err_el.text = _sanitize_xml((stderr + "\n" + stdout)[-16000:])
         else:
+            passed_n = int(item.get("tests_passed", 0))
+            skipped_n = int(item.get("tests_skipped", 0))
+            failed_n = int(item.get("tests_failed", 0))
+            # Never fabricate a passing JUnit testcase when a file ran 0 tests.
+            if item.get("ok") and not infra_error and passed_n == 0 and failed_n == 0 and skipped_n == 0:
+                continue
             total_cases += 1
             dur_s = float(item.get("guest_test_ms", item.get("e2e_vm_ms", 0.0))) / 1000.0
             tc = ET.SubElement(
@@ -154,6 +160,9 @@ def write_junit_xml(
                     ),
                 )
                 fail_el.text = _sanitize_xml((stderr + "\n" + stdout)[-16000:])
+            elif passed_n == 0 and skipped_n > 0:
+                total_skipped += 1
+                ET.SubElement(tc, "skipped")
             if stdout:
                 so = ET.SubElement(tc, "system-out")
                 so.text = stdout[-8000:]

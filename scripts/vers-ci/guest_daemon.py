@@ -45,6 +45,14 @@ _PYTEST_SHORT_FAIL_RE = re.compile(r"^(FAILED|ERROR)\s+(\S+::\S+)(?:\s+-\s+(.*))
 _PYTEST_SUMMARY_LINE_RE = re.compile(r"\bin\s+[0-9.]+s\b")
 _PYTEST_COUNT_RE = re.compile(r"\b(\d+)\s+(passed|failed|skipped|errors?|xfailed|xpassed)\b")
 
+# Cargo / Rust libtest output matchers.
+_CARGO_CASE_RE = re.compile(
+    r"^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED|ignored)(?:,\s*(.*?))?(?:\s+<([0-9.]+)s>)?\s*$"
+)
+_CARGO_SUMMARY_RE = re.compile(
+    r"^test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;"
+)
+
 # Shell syntax indicators for test.command templates (checked BEFORE substituting {file}).
 _SHELL_META_RE = re.compile(r"(?:&&|\|\||[;|><`\n]|\$\()")
 _LEADING_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -255,6 +263,63 @@ def parse_pytest_output(
     }
 
 
+def parse_cargo_test_output(
+    stdout: str, stderr: str, exit_code: int = 0, file_path: str = ""
+) -> dict[str, Any]:
+    _ = file_path
+    combined = _strip_ansi(stdout + "\n" + stderr)
+    cases: list[dict[str, Any]] = []
+    tests_passed = 0
+    tests_failed = 0
+    tests_skipped = 0
+    saw_summary = False
+    summary_failed = False
+
+    status_map = {"ok": "pass", "FAILED": "fail", "ignored": "skip"}
+
+    for raw_line in combined.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_case = _CARGO_CASE_RE.match(line)
+        if m_case:
+            name, raw_status, reason, dur_s = m_case.groups()
+            entry: dict[str, Any] = {
+                "status": status_map[raw_status],
+                "name": name.strip(),
+                "duration_ms": round(float(dur_s) * 1000.0, 3) if dur_s else 0.0,
+            }
+            if reason:
+                entry["message"] = reason.strip()
+            cases.append(entry)
+            continue
+
+        m_sum = _CARGO_SUMMARY_RE.match(line)
+        if m_sum:
+            saw_summary = True
+            res_status, p_str, f_str, i_str = m_sum.groups()
+            tests_passed += int(p_str)
+            tests_failed += int(f_str)
+            tests_skipped += int(i_str)
+            if res_status == "FAILED":
+                summary_failed = True
+
+    if not saw_summary and cases:
+        tests_passed = sum(1 for c in cases if c["status"] == "pass")
+        tests_failed = sum(1 for c in cases if c["status"] == "fail")
+        tests_skipped = sum(1 for c in cases if c["status"] == "skip")
+
+    if (exit_code != 0 or summary_failed) and tests_failed == 0:
+        tests_failed = 1
+
+    return {
+        "cases": cases,
+        "tests_passed": tests_passed,
+        "tests_failed": tests_failed,
+        "tests_skipped": tests_skipped,
+    }
+
+
 def parse_generic_output(
     stdout: str, stderr: str, exit_code: int = 0, file_path: str = ""
 ) -> dict[str, Any]:
@@ -280,29 +345,40 @@ def parse_test_output(
         return parse_bun_test_output(stdout, stderr)
     if fmt == "pytest":
         return parse_pytest_output(stdout, stderr, exit_code=exit_code, file_path=file_path)
+    if fmt == "cargo":
+        return parse_cargo_test_output(stdout, stderr, exit_code=exit_code, file_path=file_path)
     if fmt == "generic":
         return parse_generic_output(stdout, stderr, exit_code=exit_code, file_path=file_path)
 
     combined = _strip_ansi(stdout + "\n" + stderr)
+    lines = [line.strip() for line in combined.splitlines()]
     if any(
-        _CASE_LINE_RE.match(line.strip())
-        or _SUMMARY_PASS_RE.match(line.strip())
-        or _SUMMARY_FAIL_RE.match(line.strip())
-        for line in combined.splitlines()
+        _CASE_LINE_RE.match(line)
+        or _SUMMARY_PASS_RE.match(line)
+        or _SUMMARY_FAIL_RE.match(line)
+        for line in lines
     ):
         return parse_bun_test_output(stdout, stderr)
 
     if any(
-        _PYTEST_VERBOSE_RE.match(line.strip())
-        or _PYTEST_SHORT_FAIL_RE.match(line.strip())
+        _CARGO_CASE_RE.match(line) or _CARGO_SUMMARY_RE.match(line)
+        for line in lines
+    ):
+        return parse_cargo_test_output(stdout, stderr, exit_code=exit_code, file_path=file_path)
+
+    if any(
+        _PYTEST_VERBOSE_RE.match(line)
+        or _PYTEST_SHORT_FAIL_RE.match(line)
         or (_PYTEST_SUMMARY_LINE_RE.search(line) and _PYTEST_COUNT_RE.search(line))
-        for line in combined.splitlines()
+        for line in lines
     ):
         return parse_pytest_output(stdout, stderr, exit_code=exit_code, file_path=file_path)
 
     hint = " ".join(command_hint) if isinstance(command_hint, list) else str(command_hint or "")
     if re.search(r"\bbun\b", hint):
         return parse_bun_test_output(stdout, stderr)
+    if re.search(r"\bcargo\b", hint):
+        return parse_cargo_test_output(stdout, stderr, exit_code=exit_code, file_path=file_path)
     if re.search(r"\bpytest\b", hint):
         return parse_pytest_output(stdout, stderr, exit_code=exit_code, file_path=file_path)
     return parse_generic_output(stdout, stderr, exit_code=exit_code, file_path=file_path)

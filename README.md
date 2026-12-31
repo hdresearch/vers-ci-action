@@ -64,7 +64,7 @@ jobs:
           api-key: ${{ secrets.VERS_API_KEY }}
 ```
 
-3. Set `VERS_VMM_URL` as a repository variable and `VERS_API_KEY` as a repository secret.
+3. Set `VERS_VMM_URL` (e.g., `https://vers.sh`) as a repository variable and `VERS_API_KEY` as a repository secret.
 
 That's it. On pushes to `main`, `build-base` boots a clean sandbox, runs `setup` (leaving installed dependencies and any background services warm in memory), and saves a base snapshot. On pull requests, `run` resumes that snapshot, syncs changed files, takes a PR snapshot, and runs each matching test file in its own isolated microVM in parallel.
 
@@ -98,7 +98,7 @@ pattern = "tests/**/test_*.py"
 command = ".venv/bin/pytest -v {file}"
 concurrency = 16
 timeout_secs = 120
-junit_format = "pytest"
+junit_format = "pytest" # auto | bun | pytest | cargo | generic
 
 [sandbox]
 # overlay_mb = 256

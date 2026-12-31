@@ -29,6 +29,7 @@ from guest_daemon import (
     build_test_command,
     make_handler,
     parse_bun_test_output,
+    parse_cargo_test_output,
     parse_generic_output,
     parse_pytest_output,
     parse_test_output,
@@ -763,7 +764,7 @@ class SecurityAndParsersTests(unittest.TestCase):
                 env={
                     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "VERS_CI_ACTION_PATH": str(troot),
-                    "VERS_VMM_URL": "https://burst.vers.sh",
+                    "VERS_VMM_URL": "https://vers.sh",
                     "VERS_API_KEY": "tok",
                     "INPUT_MODE": "run",
                     "INPUT_REPO": ".",
@@ -976,6 +977,167 @@ class SecurityAndParsersTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_ensure_template_ready_retries_transient_poll_errors(self) -> None:
+        cfg = vers_ci_config.VersCiConfig(
+            project="retry-demo",
+            template="oci-retry",
+            image="ghcr.io/example/ci:v1",
+            sandbox=vers_ci_config.SandboxConfig(prepare_timeout_secs=30),
+        )
+
+        class StubClient:
+            def __init__(self, responses: list[Any]) -> None:
+                self.responses = list(responses)
+                self.poll_calls = 0
+
+            def ingest_template(self, **_: Any) -> dict[str, Any]:
+                return {"name": "oci-retry", "status": "building"}
+
+            def get_template(self, name: str) -> dict[str, Any]:
+                self.poll_calls += 1
+                item = self.responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        # Retries network/timeout (status=None) and 503 until ready.
+        client = StubClient(
+            [
+                VmmError("GET /v1/templates/oci-retry failed: TimeoutError: timed out", status=None),
+                VmmError("GET /v1/templates/oci-retry -> HTTP 503: unavailable", status=503),
+                {"name": "oci-retry", "status": "ready", "manifest_digest": "sha256:retryok"},
+            ]
+        )
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(vers_ci.time, "sleep", return_value=None),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            digest = vers_ci.ensure_template_ready(client, cfg)  # type: ignore[arg-type]
+        self.assertEqual(digest, "sha256:retryok")
+        self.assertEqual(client.poll_calls, 3)
+        self.assertIn("Transient poll error", err_buf.getvalue())
+
+        # Non-transient 404 aborts immediately without retrying.
+        client_404 = StubClient(
+            [
+                VmmError("not found", status=404),
+                {"name": "oci-retry", "status": "ready", "manifest_digest": "sha256:nope"},
+            ]
+        )
+        with (
+            mock.patch.object(vers_ci.time, "sleep", return_value=None),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(VmmError) as ctx_404,
+        ):
+            vers_ci.ensure_template_ready(client_404, cfg)  # type: ignore[arg-type]
+        self.assertEqual(ctx_404.exception.status, 404)
+        self.assertEqual(client_404.poll_calls, 1)
+
+    def test_cargo_output_parser_autodetect_and_junit_xml(self) -> None:
+        # Config + CLI accept junit_format = "cargo".
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            write(repo, "vers-ci.toml", '[test]\njunit_format = "cargo"\n')
+            cfg = vers_ci_config.load_config(repo)
+            self.assertEqual(cfg.test.junit_format, "cargo")
+        parsed_cli = vers_ci.build_parser().parse_args(["run", "--junit-format", "cargo"])
+        self.assertEqual(parsed_cli.junit_format, "cargo")
+
+        # Multi-binary passing + ignored run with ANSI escapes and `finished in ...s`.
+        pass_out = (
+            "running 3 tests\n"
+            "test unit::test_alpha ... \x1b[32mok\x1b[0m\n"
+            "test unit::test_beta ... \x1b[32mok\x1b[0m\n"
+            "test unit::test_slow ... \x1b[33mignored\x1b[0m, needs network\n"
+            "\n"
+            "test result: \x1b[32mok\x1b[0m. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+            "running 1 test\n"
+            "test doc::test_gamma ... ok\n"
+            "\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n"
+        )
+        p_pass = parse_test_output(pass_out, "", exit_code=0, fmt="auto", file_path="tests/integration.rs")
+        self.assertEqual((p_pass["tests_passed"], p_pass["tests_failed"], p_pass["tests_skipped"]), (3, 0, 1))
+        self.assertEqual([c["status"] for c in p_pass["cases"]], ["pass", "pass", "skip", "pass"])
+        self.assertEqual(p_pass["cases"][2]["message"], "needs network")
+
+        # Failing run with mixed pass/fail/ignored cases + JUnit XML emission.
+        fail_out = (
+            "running 3 tests\n"
+            "test api::test_ok ... ok\n"
+            "test api::test_broken ... FAILED\n"
+            "test api::test_skip ... ignored\n"
+            "\n"
+            "test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.05s\n"
+        )
+        p_fail = parse_cargo_test_output(fail_out, "error: test failed", exit_code=101, file_path="tests/api.rs")
+        self.assertEqual((p_fail["tests_passed"], p_fail["tests_failed"], p_fail["tests_skipped"]), (1, 1, 1))
+
+        # Auto-detect via command_hint on compile failure (non-zero exit, 0 parsed failures -> tests_failed=1).
+        p_compile_err = parse_test_output(
+            "",
+            "error[E0425]: cannot find value `x`",
+            exit_code=101,
+            fmt="auto",
+            file_path="tests/api.rs",
+            command_hint="cargo test --test api",
+        )
+        self.assertEqual((p_compile_err["tests_passed"], p_compile_err["tests_failed"]), (0, 1))
+
+        # Anti-false-pass: 0-test exit-0 run produces 0 passed and 0 JUnit passing testcases.
+        zero_out = (
+            "running 0 tests\n\n"
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        )
+        p_zero = parse_test_output(zero_out, "", exit_code=0, fmt="auto", file_path="tests/empty.rs")
+        self.assertEqual((p_zero["tests_passed"], p_zero["tests_failed"], p_zero["tests_skipped"]), (0, 0, 0))
+        self.assertEqual(p_zero["cases"], [])
+
+        p_empty_hint = parse_test_output("", "", exit_code=0, fmt="auto", command_hint="cargo test --test empty")
+        self.assertEqual((p_empty_hint["tests_passed"], p_empty_hint["tests_failed"]), (0, 0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            j_fail = pathlib.Path(tmp) / "cargo-fail.xml"
+            write_junit_xml(
+                j_fail,
+                suite_name="rust-suite",
+                results=[
+                    {
+                        "file": "tests/api.rs",
+                        "ok": False,
+                        "exit_code": 101,
+                        "cases": p_fail["cases"],
+                        "tests_passed": p_fail["tests_passed"],
+                        "tests_failed": p_fail["tests_failed"],
+                        "tests_skipped": p_fail["tests_skipped"],
+                        "stdout": fail_out,
+                        "stderr": "error: test failed",
+                        "guest_test_ms": 50.0,
+                    },
+                    {
+                        "file": "tests/empty.rs",
+                        "ok": True,
+                        "exit_code": 0,
+                        "cases": p_zero["cases"],
+                        "tests_passed": p_zero["tests_passed"],
+                        "tests_failed": p_zero["tests_failed"],
+                        "tests_skipped": p_zero["tests_skipped"],
+                        "stdout": zero_out,
+                        "stderr": "",
+                        "guest_test_ms": 5.0,
+                    },
+                ],
+                total_wall_s=0.1,
+            )
+            root = ET.fromstring(j_fail.read_text(encoding="utf-8"))
+            # 3 cases from tests/api.rs (1 pass, 1 fail, 1 skip); 0 fabricated from tests/empty.rs.
+            self.assertEqual(root.attrib["tests"], "3")
+            self.assertEqual(root.attrib["failures"], "1")
+            self.assertEqual(root.attrib["skipped"], "1")
+            self.assertEqual(root.attrib["errors"], "0")
 
 
 if __name__ == "__main__":

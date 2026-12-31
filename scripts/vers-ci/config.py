@@ -27,7 +27,7 @@ DEFAULT_AUTO_CACHE_GLOBS = [
     "Gemfile.lock",
 ]
 VALID_PRESETS = ("generic",)
-VALID_JUNIT_FORMATS = ("auto", "bun", "pytest", "generic")
+VALID_JUNIT_FORMATS = ("auto", "bun", "pytest", "cargo", "generic")
 
 _TOP_KEYS = {
     "project",

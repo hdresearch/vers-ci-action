@@ -7,7 +7,7 @@ inputs:
     required: false
     default: "run"
   vmm-url:
-    description: "Base URL of the vers-vmm or Burst API endpoint (e.g. https://burst.vers.sh)."
+    description: "Base URL of the vers-vmm or Burst API endpoint (e.g. https://vers.sh)."
     required: true
   api-key:
     description: "API key for vers-vmm / Burst (passed via VERS_API_KEY env var; never sent to guests)."

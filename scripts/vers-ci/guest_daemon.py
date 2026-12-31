@@ -333,7 +333,8 @@ class GuestDaemonState:
 
     def base_test_env(self) -> dict[str, str]:
         env = os.environ.copy()
-        env.pop("VERS_API_KEY", None)
+        for secret_key in ("VERS_API_KEY", "VERS_REGISTRY_USERNAME", "VERS_REGISTRY_PASSWORD"):
+            env.pop(secret_key, None)
         env.update(
             {
                 "HOME": env.get("HOME", "/root"),
@@ -348,7 +349,11 @@ class GuestDaemonState:
     ) -> dict[str, Any]:
         """Run a setup/prep shell command writing logs to files so background daemons never hang pipes."""
         print(f"[sync] {label}: ({cwd}) {cmd}", flush=True)
-        safe_env = {str(k): str(v) for k, v in env.items() if str(k) != "VERS_API_KEY"}
+        safe_env = {
+            str(k): str(v)
+            for k, v in env.items()
+            if str(k) not in ("VERS_API_KEY", "VERS_REGISTRY_USERNAME", "VERS_REGISTRY_PASSWORD")
+        }
         with (
             tempfile.TemporaryFile(mode="w+b") as out_fh,
             tempfile.TemporaryFile(mode="w+b") as err_fh,
@@ -421,10 +426,11 @@ class GuestDaemonState:
             setup_cmd = payload.get("setup_cmd")
             prep_cmd = payload.get("prep_cmd")
             base_env = os.environ.copy()
-            base_env.pop("VERS_API_KEY", None)
+            for secret_key in ("VERS_API_KEY", "VERS_REGISTRY_USERNAME", "VERS_REGISTRY_PASSWORD"):
+                base_env.pop(secret_key, None)
             base_env["VERS_CI_REPO_ROOT"] = self.repo_root
             for k, v in (payload.get("setup_env") or {}).items():
-                if str(k) != "VERS_API_KEY":
+                if str(k) not in ("VERS_API_KEY", "VERS_REGISTRY_PASSWORD"):
                     base_env[str(k)] = str(v)
 
             if setup_cmd:

@@ -73,7 +73,7 @@ That's it. On pushes to `main`, `build-base` boots a clean sandbox, runs `setup`
 
 ## Configuration
 
-When you need custom templates, PR prep commands, concurrency limits, or snapshot retention, expand `vers-ci.toml` into explicit sections. If you set `[pr].prep_cmd`, it runs during `build-base` and only re-runs on PRs that touch `prep_watch_globs`.
+When you need custom templates, self-serve OCI images, PR prep commands, concurrency limits, or snapshot retention, expand `vers-ci.toml` into explicit sections. Set `image = "ghcr.io/org/ci:tag"` (or a `[template]` table) to have Burst ingest your container image on demand via `/v1/templates`, and run `vers_ci.py inspect` / `vers_ci.py check` (or `mode: check`) to inspect endpoint ceilings and validate your config. If you set `[pr].prep_cmd`, it runs during `build-base` and only re-runs on PRs that touch `prep_watch_globs`.
 
 <details>
 <summary>Full <code>vers-ci.toml</code> example</summary>
@@ -117,9 +117,11 @@ See [`examples/vers-ci-python.toml`](./examples/vers-ci-python.toml) for a comme
 
 | Name | Description | Default |
 | --- | --- | --- |
-| `vmm-url` | Burst or `vers-vmm` API URL (required) | |
+| `vmm-url` | Burst or `vers-vmm` API URL (optional only for offline `check` mode) | `""` |
 | `api-key` | API key for the VMM endpoint (kept on the runner) | `""` |
-| `mode` | `run` for PR test fan-out or `build-base` for `main` snapshots | `"run"` |
+| `registry-username` | Optional OCI registry username for private template ingestion (runner-only) | `""` |
+| `registry-password` | Optional OCI registry password/token for private template ingestion (runner-only) | `""` |
+| `mode` | `run`, `build-base`, `check`, or `inspect` | `"run"` |
 | `repo` | Path to the checked-out repository | `"."` |
 | `config` | Path to `vers-ci.toml` (auto-discovered at `<repo>/vers-ci.toml`) | `""` |
 | `project` | Project name isolating base snapshots within a tenant | `""` |

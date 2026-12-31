@@ -3,14 +3,23 @@ description: Run 1-file-per-VM CI test fan-out or build warm-RAM base snapshots 
 
 inputs:
   mode:
-    description: "Execution mode: 'run' (PR snapshot + 1-file-per-VM fan-out) or 'build-base' (main branch base snapshot)."
+    description: "Execution mode: 'run' (PR snapshot + 1-file-per-VM fan-out), 'build-base' (main branch base snapshot), 'check' (validate config/ceilings), or 'inspect' (query endpoint capabilities)."
     required: false
     default: "run"
   vmm-url:
-    description: "Base URL of the vers-vmm or Burst API endpoint (e.g. https://burst.vers.sh)."
-    required: true
+    description: "Base URL of the vers-vmm or Burst API endpoint (e.g. https://burst.vers.sh). Optional only for offline 'check' mode."
+    required: false
+    default: ""
   api-key:
     description: "API key for vers-vmm / Burst (passed via VERS_API_KEY env var; never sent to guests)."
+    required: false
+    default: ""
+  registry-username:
+    description: "Optional OCI registry username for private template ingestion (passed via VERS_REGISTRY_USERNAME env var; never sent to guests)."
+    required: false
+    default: ""
+  registry-password:
+    description: "Optional OCI registry password or token for private template ingestion (passed via VERS_REGISTRY_PASSWORD env var; never sent to guests)."
     required: false
     default: ""
   repo:
@@ -89,6 +98,8 @@ runs:
         VERS_CI_ACTION_PATH: ${{ github.action_path }}
         VERS_VMM_URL: ${{ inputs.vmm-url }}
         VERS_API_KEY: ${{ inputs.api-key }}
+        VERS_REGISTRY_USERNAME: ${{ inputs.registry-username }}
+        VERS_REGISTRY_PASSWORD: ${{ inputs.registry-password }}
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_REPO: ${{ inputs.repo }}
         INPUT_CONFIG: ${{ inputs.config }}
@@ -111,8 +122,11 @@ runs:
         import sys
 
         mode = os.environ.get("INPUT_MODE", "run").strip()
-        if mode not in ("run", "build-base"):
-            print(f"ERROR: Unsupported mode {mode!r}; expected 'run' or 'build-base'", file=sys.stderr)
+        if mode not in ("run", "build-base", "check", "inspect"):
+            print(
+                f"ERROR: Unsupported mode {mode!r}; expected 'run', 'build-base', 'check', or 'inspect'",
+                file=sys.stderr,
+            )
             raise SystemExit(2)
 
         action_path = pathlib.Path(os.environ["VERS_CI_ACTION_PATH"]).resolve()
@@ -137,41 +151,68 @@ runs:
         metrics_json = os.environ.get("INPUT_METRICS_JSON", "").strip()
         extra_args = os.environ.get("INPUT_EXTRA_ARGS", "").strip()
 
-        argv = [sys.executable, str(script), mode, "--repo", repo, "--vmm-url", vmm_url]
-        if config:
-            argv.extend(["--config", config])
-        if project:
-            argv.extend(["--project", project])
-        if template:
-            argv.extend(["--template", template])
+        if mode != "check" and not vmm_url:
+            print(f"ERROR: vmm-url is required for mode={mode!r}", file=sys.stderr)
+            raise SystemExit(2)
 
-        if mode == "build-base":
-            if metrics_json:
-                argv.extend(["--out", metrics_json])
-        else:
-            argv.extend(["--pr-id", pr_id])
+        if mode == "inspect":
+            argv = [sys.executable, str(script), "inspect", "--vmm-url", vmm_url]
+        elif mode == "check":
+            argv = [sys.executable, str(script), "check", "--repo", repo]
+            if vmm_url:
+                argv.extend(["--vmm-url", vmm_url])
+            if config:
+                argv.extend(["--config", config])
+            if project:
+                argv.extend(["--project", project])
+            if template:
+                argv.extend(["--template", template])
             for line in pattern_raw.splitlines():
                 pat = line.strip()
                 if pat:
                     argv.extend(["--pattern", pat])
             if concurrency:
                 argv.extend(["--concurrency", concurrency])
-            if junit_xml:
-                argv.extend(["--junit-xml", junit_xml])
-            if metrics_json:
-                argv.extend(["--json-out", metrics_json])
+        else:
+            argv = [sys.executable, str(script), mode, "--repo", repo, "--vmm-url", vmm_url]
+            if config:
+                argv.extend(["--config", config])
+            if project:
+                argv.extend(["--project", project])
+            if template:
+                argv.extend(["--template", template])
+
+            if mode == "build-base":
+                if metrics_json:
+                    argv.extend(["--out", metrics_json])
+            else:
+                argv.extend(["--pr-id", pr_id])
+                for line in pattern_raw.splitlines():
+                    pat = line.strip()
+                    if pat:
+                        argv.extend(["--pattern", pat])
+                if concurrency:
+                    argv.extend(["--concurrency", concurrency])
+                if junit_xml:
+                    argv.extend(["--junit-xml", junit_xml])
+                if metrics_json:
+                    argv.extend(["--json-out", metrics_json])
 
         if extra_args:
             argv.extend(shlex.split(extra_args))
 
-        # VERS_API_KEY is inherited via environment (never placed in argv).
+        # VERS_API_KEY and VERS_REGISTRY_* are inherited via environment (never placed in argv).
         proc = subprocess.run(argv, check=False)
 
         snapshot_id = ""
         passed = ""
         failed = ""
         out_junit = junit_xml if (mode == "run" and junit_xml and pathlib.Path(junit_xml).is_file()) else ""
-        out_metrics = metrics_json if (metrics_json and pathlib.Path(metrics_json).is_file()) else ""
+        out_metrics = (
+            metrics_json
+            if (mode in ("run", "build-base") and metrics_json and pathlib.Path(metrics_json).is_file())
+            else ""
+        )
 
         if out_metrics:
             try:

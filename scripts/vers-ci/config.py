@@ -29,7 +29,19 @@ DEFAULT_AUTO_CACHE_GLOBS = [
 VALID_PRESETS = ("generic",)
 VALID_JUNIT_FORMATS = ("auto", "bun", "pytest", "generic")
 
-_TOP_KEYS = {"project", "template", "preset", "setup", "base", "pr", "test", "sandbox", "snapshots"}
+_TOP_KEYS = {
+    "project",
+    "template",
+    "image",
+    "image_size_mib",
+    "preset",
+    "setup",
+    "base",
+    "pr",
+    "test",
+    "sandbox",
+    "snapshots",
+}
 _BASE_KEYS = {"cache_globs", "setup_cmd", "env"}
 _PR_KEYS = {"prep_cmd", "prep_watch_globs", "env"}
 _TEST_KEYS = {
@@ -95,6 +107,8 @@ class VersCiConfig:
     from_file: bool = False
     project: str = "default"
     template: str | None = None
+    image: str | None = None
+    image_size_mib: int | None = None
     preset: str = "generic"
     base: BaseConfig = dataclasses.field(default_factory=BaseConfig)
     pr: PrConfig = dataclasses.field(default_factory=PrConfig)
@@ -102,10 +116,24 @@ class VersCiConfig:
     sandbox: SandboxConfig = dataclasses.field(default_factory=SandboxConfig)
     snapshots: SnapshotsConfig = dataclasses.field(default_factory=SnapshotsConfig)
 
+    def effective_template(self) -> str | None:
+        return _resolve_image_template_name(self.project, self.template) if self.image else self.template
+
 
 def _sanitize_project_name(raw: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw.strip()).strip("-")
     return cleaned or "default"
+
+
+def _resolve_image_template_name(project: str, template: str | None) -> str:
+    name = template or re.sub(r"[^A-Za-z0-9._-]+", "-", f"vers-ci-{project}").strip("-.")[:64]
+    if name == "default":
+        raise ConfigError("template cannot be 'default' when `image` is set")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+        raise ConfigError(
+            f"Invalid template name {name!r}; must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}"
+        )
+    return name
 
 
 def _check_keys(section: str, data: dict[str, Any], allowed: set[str]) -> None:
@@ -176,8 +204,8 @@ def _as_env(data: dict[str, Any], key: str, field_name: str) -> dict[str, str]:
     for k, v in val.items():
         if not isinstance(k, str) or not isinstance(v, str):
             raise ConfigError(f"{field_name} entries must be strings")
-        if k == "VERS_API_KEY":
-            raise ConfigError(f"{field_name} must not contain VERS_API_KEY (never send API keys to guests)")
+        if k in ("VERS_API_KEY", "VERS_REGISTRY_PASSWORD"):
+            raise ConfigError(f"{field_name} must not contain {k} (never send credentials to guests)")
         out[k] = v
     return out
 
@@ -273,6 +301,12 @@ def load_config(repo_dir: pathlib.Path, config_path: str | pathlib.Path | None =
         raise ConfigError(f"Invalid project name in config: {project!r}")
 
     template = _as_opt_str(raw, "template", "template")
+    image = _as_opt_str(raw, "image", "image")
+    image_size_mib = _as_pos_int(raw, "image_size_mib", "image_size_mib", None)
+    if image_size_mib is not None and image is None:
+        raise ConfigError("image_size_mib requires `image`")
+    if image is not None:
+        _resolve_image_template_name(project, template)
 
     base_tbl = _as_table(raw, "base")
     _check_keys("[base]", base_tbl, _BASE_KEYS)
@@ -355,6 +389,8 @@ def load_config(repo_dir: pathlib.Path, config_path: str | pathlib.Path | None =
         from_file=True,
         project=project,
         template=template,
+        image=image,
+        image_size_mib=image_size_mib,
         preset=preset,
         base=base_cfg,
         pr=pr_cfg,
@@ -381,6 +417,11 @@ def apply_cli_overrides(cfg: VersCiConfig, args: argparse.Namespace) -> VersCiCo
         out.project = args.project
     if getattr(args, "template", None) is not None:
         out.template = args.template
+    cli_image = getattr(args, "image", None)
+    if cli_image is not None and cli_image.strip():
+        out.image = cli_image.strip()
+    if out.image is not None:
+        _resolve_image_template_name(out.project, out.template)
 
     if getattr(args, "setup_cmd", None) is not None:
         out.base.setup_cmd = args.setup_cmd

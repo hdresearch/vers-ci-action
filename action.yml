@@ -13,6 +13,14 @@ inputs:
     description: "API key for vers-vmm / Burst (passed via VERS_API_KEY env var; never sent to guests)."
     required: false
     default: ""
+  registry-username:
+    description: "Optional OCI registry username for private `image` ingestion (runner-only env)."
+    required: false
+    default: ""
+  registry-password:
+    description: "Optional OCI registry password/token for private `image` ingestion (runner-only env)."
+    required: false
+    default: ""
   repo:
     description: "Path to the checked-out repository."
     required: false
@@ -89,6 +97,8 @@ runs:
         VERS_CI_ACTION_PATH: ${{ github.action_path }}
         VERS_VMM_URL: ${{ inputs.vmm-url }}
         VERS_API_KEY: ${{ inputs.api-key }}
+        VERS_REGISTRY_USERNAME: ${{ inputs.registry-username }}
+        VERS_REGISTRY_PASSWORD: ${{ inputs.registry-password }}
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_REPO: ${{ inputs.repo }}
         INPUT_CONFIG: ${{ inputs.config }}

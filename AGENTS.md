@@ -17,9 +17,15 @@ This guide is for AI coding agents integrating `hdresearch/vers-ci-action` into 
   - Repository variable `VERS_VMM_URL` (e.g., `https://burst.vers.sh`)
   - Repository secret `VERS_API_KEY` (kept on the runner; never passed to guests)
 
-## Step 1: Inspect the target repository
+## Step 1: Inspect the endpoint and target repository
 
-Before writing config, inspect the target repository for:
+If `VERS_VMM_URL` and `VERS_API_KEY` are available, query `GET /v1/capabilities` first so you know the endpoint's exact compute ceilings, rate limits, and available templates instead of guessing:
+
+```bash
+python3 scripts/vers-ci/vers_ci.py inspect --vmm-url "$VERS_VMM_URL"
+```
+
+Then inspect the target repository for:
 
 - **Runtime and lockfiles**: Python (`pyproject.toml`, `uv.lock`, `requirements*.txt`, `poetry.lock`), JS/TS (`package.json`, `bun.lock`, `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`), Rust (`Cargo.lock`), Go (`go.sum`), or Ruby (`Gemfile.lock`).
 - **Dependency footprint on disk**: Check whether installed dependencies fit comfortably inside the sandbox overlay (<= ~1–2 GiB) or require a pre-baked template image.
@@ -92,9 +98,10 @@ cleanup_pr = true
 
 ### Schema rules and constraints
 
+- **Self-serve OCI images (`image`)**: Set top-level `image = "ghcr.io/org/ci:tag"` (plus optional `template = "my-name"` and `image_size_mib = 4096`). `vers-ci` calls `POST /v1/templates`, polls until `ready`, and hashes `image` + `manifest_digest` into the base cache key. Pin images by digest (`@sha256:...`) or commit-SHA tag so updates roll base snapshots cleanly. For private registries, pass `registry-username` and `registry-password` action inputs (`VERS_REGISTRY_USERNAME` / `VERS_REGISTRY_PASSWORD` env vars; never in TOML or guest env).
 - **Do not mix shorthand and `[base].setup_cmd`**: Setting both top-level `setup` and `[base].setup_cmd` raises `ConfigError`.
 - **Do not set `[sandbox].ram_mib`**: `vers-vmm` ignores `ram_mib` on `POST /v1/sandboxes`, so `config.py` rejects `sandbox.ram_mib` with `ConfigError`. Guest RAM is configured on the host (`--ram-mib`).
-- **Do not put `VERS_API_KEY` in `[base.env]` or `[pr.env]`**: Rejected with `ConfigError` so API credentials never enter guest VMs.
+- **Do not put `VERS_API_KEY` or `VERS_REGISTRY_PASSWORD` in `[base.env]` or `[pr.env]`**: Rejected with `ConfigError` so credentials never enter guest VMs.
 - **`project` characters**: Must match `[A-Za-z0-9_.-]+`. Isolates base snapshots when multiple repositories share one tenant.
 - **`test.pattern` glob rules**: Accepts a string or list of strings. Supports `**`, `*`, `?`, leading/intermediate `./`, and bracket classes (`[0-9]`, `[!a-z]`). In multi-pattern configs, any pattern matching 0 files prints a warning on stderr.
 - **`test.command` and `{file}` substitution**: Accepts a string or argv list. When no shell metacharacters (`&&`, `||`, `;`, `|`, `>`, `<`, `` ` ``, `$()`, newlines, or leading `VAR=`) appear, the command runs as direct `argv` with `{file}` replaced safely. When shell syntax is present, the daemon runs `bash -c` (or `sh -c`) and passes the path via `$VERS_CI_TEST_FILE`. If `{file}` is omitted, the test file path is appended as the final argument.
@@ -178,25 +185,22 @@ Understand the two modes of `pr.prep_cmd`:
 
 **Gotcha — `[pr.env]` is inherited by both `prep_cmd` and test workers**: If `[pr.env]` sets a flag that tells a test worker to skip codegen or setup (e.g., `SKIP_CODEGEN = "1"`), `prep_cmd` also sees that flag. Explicitly `unset` it at the top of `prep_cmd` so generation actually runs.
 
-### Overlay size, `/tmp`, and pre-baked templates
+### Overlay size, `/tmp`, and self-serve OCI templates
 
 - **`sandbox.overlay_mb` sizes both root overlay and `/tmp`**: `vers-vmm` clamps `overlay_mb` to `16..=4096` MiB (further capped by the host's `--overlay-mb`, default `256`) and mounts `/tmp` tmpfs at `max(overlay_mb, 256)` MiB. Guest RAM does not control `/tmp` size.
-- **Large dependency trees (> ~1–2 GiB)**: Do not install gigabytes of `node_modules` or `.venv` into the runtime overlay on every cache miss. Instead, pre-bake locked dependencies into a custom template image:
-  1. Install dependencies in the template at `/workspace/repo` (or a system path) and remove tracked source files from `/workspace/repo` before finalizing the image so `vers-ci-action` syncs cleanly without leftover files.
-  2. In `base.setup_cmd`, use fast offline paths when pre-baked dependencies are already present, and keep `overlay_mb` sized for `/tmp` (e.g., database data dir + test scratch space).
-  3. **Removed-dependency trade-off**: A pre-baked template keeps packages installed at image-build time even if a PR removes one from a lockfile. If strict pruning is required, bake a lockfile hash into the template and fail closed in `setup_cmd` (prompting an image rebuild) when lockfiles diverge, or document the gap.
-- **Host capacity ceilings for heavy suites**: If a template uses larger RAM, overlays, or concurrency, ensure the `vers-vmm` host is configured with adequate `--ram-mib`, `--overlay-mb`, `--max-session-ram-mib`, `--max-tenant-snapshot-ram-mib`, and `vers-router` API key `--max-in-flight` >= `2 * concurrency`.
+- **Large dependency trees (> ~1–2 GiB)**: Pre-bake dependencies (plus `python3` on `PATH` and any services like Postgres) into an OCI image and point `vers-ci.toml` at it with `image = "ghcr.io/org/repo-ci:v1"` (and optional `image_size_mib = 4096`). Keep `/workspace/repo` free of tracked source files inside the image so sync leaves no stale files.
+  - In GitHub Actions, a `Dockerfile`-based repo can build and push directly to GHCR with `GITHUB_TOKEN` (`permissions: { packages: write }`) before `mode: build-base`, then pass `registry-username: ${{ github.actor }}`, `registry-password: ${{ secrets.GITHUB_TOKEN }}`, and `extra-args: --image ghcr.io/${{ github.repository }}-ci:${{ github.sha }}`.
+  - **Removed-dependency trade-off**: A pre-baked image keeps packages installed at image-build time even if a PR removes one from a lockfile. Rebuild the image when lockfiles change, or bake a lockfile hash and fail closed in `setup_cmd`.
+- **Check ceilings before running**: Run `python3 scripts/vers-ci/vers_ci.py check --repo . --vmm-url "$VERS_VMM_URL"` to verify `overlay_mb`, `max_dirty_disk_mib`, `concurrency` vs `max_tenant_sandboxes` / `max_in_flight`, template availability, and `image_size_mib`.
 
 ## Step 5: Verify the integration
 
 Before handing off or opening a PR:
 
-1. **Validate TOML syntax and config rules**:
-   - Parse `vers-ci.toml` with Python 3.11+ `tomllib` (or run `python3 scripts/vers-ci/vers_ci.py cache-key --repo <target> --json` if this repo is checked out locally).
-   - Confirm `vers-ci.toml` has no unknown keys, no `sandbox.ram_mib`, no `VERS_API_KEY` in `env`, and no mix of `setup` and `[base].setup_cmd`.
-2. **Verify test file discovery**:
-   - Check that `[test].pattern` (or inferred globs) matches the exact expected tracked/unignored test files and produces zero unmatched-pattern warnings.
-3. **Verify workflow YAML**:
+1. **Run `vers_ci.py check`**:
+   - Offline: `python3 scripts/vers-ci/vers_ci.py check --repo <target>` validates TOML syntax, schema constraints, cache key, and test file discovery.
+   - Online (with `--vmm-url "$VERS_VMM_URL"`): also verifies `overlay_mb`, `max_dirty_disk_mib`, `concurrency` vs `max_tenant_sandboxes` / `max_in_flight`, template availability, and `image_size_mib` against `GET /v1/capabilities`.
+2. **Verify workflow YAML**:
    - Run `actionlint` if installed in the target repository.
    - Check that `build-base` is gated to `main` / `workflow_dispatch`, `test` declares `needs: [build-base]`, and `vars.VERS_VMM_URL != ''` guards jobs when credentials are not yet provisioned.
 4. **Live smoke test (when `VERS_VMM_URL` and `VERS_API_KEY` are available)**:
@@ -209,7 +213,7 @@ Before handing off or opening a PR:
 A base snapshot (`vers-ci-base-<project>-<cache_key>`) is reused **only** on an exact `cache_key` match. Any change to the following forces a clean sandbox boot from `template`:
 
 - `guest_daemon.py` or `repo_tree.py` (action updates roll bases automatically)
-- `template`
+- `template` (and `image` + resolved `manifest_digest` when `image` is set)
 - `base.setup_cmd`, `base.env`, or any file matching `base.cache_globs`
 - `pr.prep_cmd`, `pr.env`, or any file matching `pr.prep_watch_globs` (when both `prep_cmd` and `prep_watch_globs` are set)
 - `--salt` (if passed via `extra-args`)

@@ -82,6 +82,8 @@ def compute_cache_key(
     cache_globs: list[str] | None = None,
     *,
     template: str | None = None,
+    template_image: str | None = None,
+    template_digest: str | None = None,
     setup_cmd: str | None = None,
     setup_env: dict[str, str] | None = None,
     prep_cmd: str | None = None,
@@ -100,22 +102,21 @@ def compute_cache_key(
     matched_cache = select(tree, cache_globs or [])
     bake_prep = bool(prep_cmd and prep_watch_globs)
     matched_prep = select(tree, prep_watch_globs or []) if bake_prep else {}
-    digest = hashlib.sha256(
-        json.dumps(
-            [
-                extra_salt,
-                "generic",
-                daemon_digest(),
-                template or "",
-                setup_cmd or "",
-                sorted((setup_env or {}).items()),
-                tree_digest(matched_cache),
-                prep_cmd if bake_prep else "",
-                sorted((prep_env or {}).items()) if bake_prep else [],
-                tree_digest(matched_prep) if bake_prep else "",
-            ]
-        ).encode()
-    ).hexdigest()
+    parts: list[Any] = [
+        extra_salt,
+        "generic",
+        daemon_digest(),
+        template or "",
+        setup_cmd or "",
+        sorted((setup_env or {}).items()),
+        tree_digest(matched_cache),
+        prep_cmd if bake_prep else "",
+        sorted((prep_env or {}).items()) if bake_prep else [],
+        tree_digest(matched_prep) if bake_prep else "",
+    ]
+    if template_image:
+        parts.extend([template_image, template_digest or ""])
+    digest = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
     return {
         "cache_key": digest[:16],
         "sha256": digest,
@@ -129,11 +130,15 @@ def _resolve_config(args: argparse.Namespace) -> VersCiConfig:
     return apply_cli_overrides(cfg, args)
 
 
-def _cache_key_from_args(args: argparse.Namespace, tree: Tree, cfg: VersCiConfig) -> dict[str, Any]:
+def _cache_key_from_args(
+    args: argparse.Namespace, tree: Tree, cfg: VersCiConfig, *, template_digest: str | None = None
+) -> dict[str, Any]:
     return compute_cache_key(
         tree,
         cfg.base.cache_globs,
-        template=cfg.template,
+        template=cfg.effective_template(),
+        template_image=cfg.image,
+        template_digest=template_digest,
         setup_cmd=cfg.base.setup_cmd,
         setup_env=cfg.base.env,
         prep_cmd=cfg.pr.prep_cmd,
@@ -141,6 +146,87 @@ def _cache_key_from_args(args: argparse.Namespace, tree: Tree, cfg: VersCiConfig
         prep_watch_globs=cfg.pr.prep_watch_globs,
         extra_salt=args.salt,
     )
+
+
+def ensure_template_ready(client: VmmClient, cfg: VersCiConfig) -> str | None:
+    """Ingest `cfg.image` via `POST /v1/templates` if configured and return its content digest."""
+    name = cfg.effective_template()
+    if not cfg.image or not name:
+        return None
+    t0 = time.monotonic()
+    print(f"[template] Ensuring {name!r} from {cfg.image}...", flush=True)
+    try:
+        rec = client.ingest_template(
+            name=name,
+            image=cfg.image,
+            size_mib=cfg.image_size_mib,
+            username=os.environ.get("VERS_REGISTRY_USERNAME") or None,
+            password=os.environ.get("VERS_REGISTRY_PASSWORD") or None,
+        )
+    except VmmError as exc:
+        if exc.status != 409:
+            raise
+        # Another concurrent run is already building this template; poll until ready.
+        rec = {"status": "building"}
+
+    deadline = t0 + float(cfg.sandbox.prepare_timeout_secs)
+    interval = 1.0
+    while True:
+        status = str(rec.get("status") or "").lower()
+        if status == "ready":
+            digest = rec.get("manifest_digest") or rec.get("blob_sha256")
+            print(
+                f"[template] {name!r} ready in {time.monotonic() - t0:.1f}s (digest={digest or 'n/a'})",
+                flush=True,
+            )
+            return str(digest) if digest else None
+        if status == "failed":
+            raise VmmError(f"Template {name!r} ingestion failed: {rec.get('error') or 'unknown error'}")
+        if time.monotonic() >= deadline:
+            raise VmmError(f"Template {name!r} timed out after {cfg.sandbox.prepare_timeout_secs}s")
+        time.sleep(interval)
+        interval = min(interval * 1.5, 5.0)
+        rec = client.get_template(name)
+
+
+def fetch_capabilities(client: VmmClient) -> dict[str, Any]:
+    """Query `GET /v1/capabilities`, falling back to `/v1/templates` + `/healthz` on older servers."""
+    try:
+        return client.capabilities()
+    except VmmError as exc:
+        if exc.status not in (404, 405, 501):
+            raise
+    templates = []
+    try:
+        templates = client.list_templates()
+    except VmmError:
+        pass
+    hz: dict[str, Any] = {}
+    try:
+        hz = client.healthz()
+    except VmmError:
+        pass
+    overlay_mb = hz.get("overlay_mb")
+    compute = (
+        {
+            "ram_mib": hz.get("ram_mib"),
+            "vcpus": hz.get("vcpus"),
+            "min_overlay_mb": min(16, overlay_mb) if isinstance(overlay_mb, int) else None,
+            "max_overlay_mb": overlay_mb,
+            "max_dirty_disk_mib": hz.get("max_dirty_disk_mib"),
+            "max_session_ram_mib": hz.get("max_session_ram_mib"),
+            "max_tenant_snapshot_ram_mib": hz.get("max_tenant_snapshot_ram_mib"),
+        }
+        if any(k in hz for k in ("ram_mib", "vcpus", "overlay_mb", "max_dirty_disk_mib"))
+        else None
+    )
+    return {
+        "ok": True,
+        "fallback": True,
+        "compute": compute,
+        "rate_limits": None,
+        "templates": {"oci_ingest_enabled": None, "available": templates},
+    }
 
 
 def sync_guest(
@@ -341,7 +427,7 @@ def snapshot_synced_guest(
     from_rootfs = sbx is None
     if sbx is None:
         sbx = start(
-            template=cfg.template,
+            template=cfg.effective_template(),
             overlay_mb=cfg.sandbox.overlay_mb,
             command=build_generic_daemon_command(guest_port),
         )
@@ -473,12 +559,13 @@ def cmd_cache_key(args: argparse.Namespace) -> int:
 def cmd_build_base(args: argparse.Namespace) -> int:
     cfg = _resolve_config(args)
     tree = checkout_tree(pathlib.Path(args.repo).resolve())
-    key_info = _cache_key_from_args(args, tree, cfg)
     client = VmmClient(args.vmm_url, api_key=args.api_key, prefer_direct_tap=args.prefer_direct_tap)
+    template_digest = ensure_template_ready(client, cfg)
+    key_info = _cache_key_from_args(args, tree, cfg, template_digest=template_digest)
     res = build_base_snapshot(client, args, tree, key_info["cache_key"], cfg=cfg)
     res["cache_key_info"] = key_info
     res["project"] = cfg.project
-    res["template"] = cfg.template
+    res["template"] = cfg.effective_template()
     if args.out:
         out_path = pathlib.Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -645,7 +732,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             if not select(tree, [pat]):
                 print(f"[run] Warning: test pattern {pat!r} matched 0 files", file=sys.stderr, flush=True)
 
-    key_info = _cache_key_from_args(args, tree, cfg)
+    template_digest = ensure_template_ready(client, cfg)
+    key_info = _cache_key_from_args(args, tree, cfg, template_digest=template_digest)
     base_name = _base_prefix(cfg.project) + key_info["cache_key"]
     base_snap_id = args.base_snapshot
     if not base_snap_id:
@@ -735,7 +823,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     report = {
         "summary_title": f"vers-ci Test Summary ({cfg.project})",
         "project": cfg.project,
-        "template": cfg.template,
+        "template": cfg.effective_template(),
         "summary": {
             "all_passed": all_passed,
             "files_total": len(results),
@@ -794,6 +882,83 @@ def cmd_list_snapshots(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_inspect(args: argparse.Namespace) -> int:
+    if not args.vmm_url:
+        raise ConfigError("Pass --vmm-url or set VERS_VMM_URL")
+    caps = fetch_capabilities(VmmClient(args.vmm_url, api_key=args.api_key))
+    print(json.dumps(caps, indent=2))
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    repo_dir = pathlib.Path(args.repo).resolve()
+    cfg = _resolve_config(args)
+    tree = checkout_tree(repo_dir)
+    key_info = _cache_key_from_args(args, tree, cfg)
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if cfg.test.command is None:
+        errors.append("No test command configured (set `test` or `[test].command`)")
+    files = discover_test_files(repo_dir, patterns=cfg.test.patterns, tree=tree) if cfg.test.patterns else []
+    if not cfg.test.patterns:
+        errors.append("No test file pattern configured or inferred (set `[test].pattern`)")
+    elif not files:
+        errors.append(f"No test files matched patterns: {cfg.test.patterns}")
+    elif not cfg.test.patterns_inferred and len(cfg.test.patterns) > 1:
+        for pat in cfg.test.patterns:
+            if not select(tree, [pat]):
+                warnings.append(f"Explicit test pattern {pat!r} matched 0 files")
+
+    vmm_url = (args.vmm_url or "").strip()
+    if vmm_url:
+        caps = fetch_capabilities(VmmClient(vmm_url, api_key=args.api_key))
+        comp = caps.get("compute") or {}
+        rl = caps.get("rate_limits") or {}
+        tmpls = caps.get("templates") or {}
+        if cfg.sandbox.overlay_mb and isinstance(comp.get("max_overlay_mb"), int):
+            if cfg.sandbox.overlay_mb > comp["max_overlay_mb"]:
+                errors.append(
+                    f"sandbox.overlay_mb ({cfg.sandbox.overlay_mb}) > max_overlay_mb ({comp['max_overlay_mb']})"
+                )
+        if cfg.sandbox.max_dirty_disk_mib and isinstance(comp.get("max_dirty_disk_mib"), int) and comp["max_dirty_disk_mib"] > 0:
+            if cfg.sandbox.max_dirty_disk_mib > comp["max_dirty_disk_mib"]:
+                warnings.append(
+                    f"sandbox.max_dirty_disk_mib ({cfg.sandbox.max_dirty_disk_mib}) > max_dirty_disk_mib ({comp['max_dirty_disk_mib']})"
+                )
+        if isinstance(comp.get("max_tenant_sandboxes"), int) and 0 < comp["max_tenant_sandboxes"] < cfg.test.concurrency:
+            warnings.append(
+                f"test.concurrency ({cfg.test.concurrency}) > max_tenant_sandboxes ({comp['max_tenant_sandboxes']})"
+            )
+        if isinstance(rl.get("max_in_flight"), int) and 0 < rl["max_in_flight"] < cfg.test.concurrency * 2:
+            warnings.append(
+                f"test.concurrency ({cfg.test.concurrency}) may hit rate_limits.max_in_flight ({rl['max_in_flight']})"
+            )
+        if cfg.image:
+            if tmpls.get("oci_ingest_enabled") is False:
+                errors.append("`image` is set, but endpoint reports oci_ingest_enabled=false")
+            if cfg.image_size_mib and isinstance(tmpls.get("max_size_mib"), int) and cfg.image_size_mib > tmpls["max_size_mib"]:
+                errors.append(f"image_size_mib ({cfg.image_size_mib}) > max_size_mib ({tmpls['max_size_mib']})")
+        elif cfg.template:
+            avail = {t.get("name") for t in (tmpls.get("available") or []) if isinstance(t, dict)}
+            if avail and cfg.template not in avail:
+                warnings.append(f"template {cfg.template!r} not in endpoint templates ({sorted(n for n in avail if n)})")
+
+    ok = not errors and (not args.strict or not warnings)
+    report = {
+        "ok": ok,
+        "project": cfg.project,
+        "template": cfg.effective_template(),
+        "image": cfg.image,
+        "cache_key": key_info["cache_key"],
+        "files_matched": len(files),
+        "errors": errors,
+        "warnings": warnings,
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="vers-ci",
@@ -805,6 +970,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_key.add_argument("--repo", default=".")
     p_key.add_argument("--config", default=None)
     p_key.add_argument("--template", default=None)
+    p_key.add_argument("--image", default=None)
     p_key.add_argument("--cache-glob", action="append")
     p_key.add_argument("--setup-cmd", default=None)
     p_key.add_argument("--salt", default="")
@@ -817,6 +983,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_base.add_argument("--vmm-url", default=os.environ.get("VERS_VMM_URL", "http://127.0.0.1:18930"))
     p_base.add_argument("--api-key", default=os.environ.get("VERS_API_KEY", ""))
     p_base.add_argument("--template", default=None)
+    p_base.add_argument("--image", default=None)
     p_base.add_argument("--guest-port", type=int, default=None)
     p_base.add_argument("--overlay-mb", type=int, default=None)
     p_base.add_argument("--max-dirty-disk-mib", type=int, default=None)
@@ -837,6 +1004,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--vmm-url", default=os.environ.get("VERS_VMM_URL", "http://127.0.0.1:18930"))
     p_run.add_argument("--api-key", default=os.environ.get("VERS_API_KEY", ""))
     p_run.add_argument("--template", default=None)
+    p_run.add_argument("--image", default=None)
     p_run.add_argument("--base-snapshot", default=None)
     p_run.add_argument("--project", default=None)
     p_run.add_argument("--prepare-timeout-secs", type=int, default=None)
@@ -870,6 +1038,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--vmm-url", default=os.environ.get("VERS_VMM_URL", "http://127.0.0.1:18930"))
     p_ls.add_argument("--api-key", default=os.environ.get("VERS_API_KEY", ""))
     p_ls.set_defaults(func=cmd_list_snapshots)
+
+    p_insp = sub.add_parser("inspect", help="Print endpoint capabilities and templates as JSON")
+    p_insp.add_argument("--vmm-url", default=os.environ.get("VERS_VMM_URL", ""))
+    p_insp.add_argument("--api-key", default=os.environ.get("VERS_API_KEY", ""))
+    p_insp.set_defaults(func=cmd_inspect)
+
+    p_chk = sub.add_parser("check", help="Validate vers-ci.toml, test discovery, and endpoint ceilings")
+    p_chk.add_argument("--repo", default=".")
+    p_chk.add_argument("--config", default=None)
+    p_chk.add_argument("--vmm-url", default=os.environ.get("VERS_VMM_URL", ""))
+    p_chk.add_argument("--api-key", default=os.environ.get("VERS_API_KEY", ""))
+    p_chk.add_argument("--template", default=None)
+    p_chk.add_argument("--image", default=None)
+    p_chk.add_argument("--salt", default="")
+    p_chk.add_argument("--strict", action="store_true")
+    p_chk.set_defaults(func=cmd_check)
 
     return ap
 

@@ -778,6 +778,205 @@ class SecurityAndParsersTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("snapshot-id=snap_1", gh_out.read_text(encoding="utf-8"))
 
+    def test_oci_image_config_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "svc"
+            repo.mkdir()
+            write(
+                repo,
+                "vers-ci.toml",
+                'project = "my-svc"\nimage = "ghcr.io/example/ci:v1"\nimage_size_mib = 4096\n',
+            )
+            cfg = vers_ci_config.load_config(repo)
+            self.assertEqual(cfg.effective_template(), "vers-ci-my-svc")
+            self.assertEqual(cfg.image, "ghcr.io/example/ci:v1")
+            self.assertEqual(cfg.image_size_mib, 4096)
+
+            overridden = vers_ci_config.apply_cli_overrides(
+                cfg, vers_ci.build_parser().parse_args(["run", "--project", "other"])
+            )
+            self.assertEqual(overridden.effective_template(), "vers-ci-other")
+
+            for bad in (
+                'image_size_mib = 4096\n',
+                'template = "default"\nimage = "ghcr.io/example/ci:v1"\n',
+                '[pr.env]\nVERS_REGISTRY_PASSWORD = "secret"\n',
+            ):
+                write(repo, "vers-ci.toml", bad)
+                with self.assertRaises(vers_ci_config.ConfigError):
+                    vers_ci_config.load_config(repo)
+
+    def test_oci_image_ingest_polling_409_and_digest_cache_roll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q")
+            git(repo, "config", "user.email", "ci@example.com")
+            git(repo, "config", "user.name", "CI")
+            write(
+                repo,
+                "vers-ci.toml",
+                'project = "oci"\n'
+                'template = "oci-py"\n'
+                'image = "ghcr.io/example/py:v1"\n'
+                "image_size_mib = 2048\n"
+                'setup = "true"\n'
+                'test = "python3 -m unittest {file}"\n',
+            )
+            write(
+                repo,
+                "tests/test_ok.py",
+                "import os, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_no_reg_secret(self):\n"
+                "        self.assertNotIn('VERS_REGISTRY_PASSWORD', os.environ)\n",
+            )
+            git(repo, "add", ".")
+            git(repo, "commit", "-q", "-m", "init")
+
+            vmm = FakeVmm(tmp_path / "vmm")
+            ingest_calls: list[dict[str, Any]] = []
+            state = {"mode": "building", "polls": 0, "digest": "sha256:aaaa"}
+
+            def fake_ingest_template(**kwargs: Any) -> dict[str, Any]:
+                ingest_calls.append(kwargs)
+                if state["mode"] == "conflict":
+                    raise VmmError("already building", status=409)
+                if state["mode"] == "ready":
+                    return {"name": kwargs["name"], "status": "ready", "manifest_digest": state["digest"]}
+                state["polls"] = 0
+                return {"name": kwargs["name"], "status": "building"}
+
+            def fake_get_template(name: str) -> dict[str, Any]:
+                state["polls"] += 1
+                if state["polls"] < 2:
+                    return {"name": name, "status": "building"}
+                return {"name": name, "status": "ready", "manifest_digest": state["digest"]}
+
+            vmm.ingest_template = fake_ingest_template  # type: ignore[attr-defined]
+            vmm.get_template = fake_get_template  # type: ignore[attr-defined]
+
+            with (
+                mock.patch.object(vers_ci, "VmmClient", return_value=vmm),
+                mock.patch.object(vers_ci.time, "sleep", return_value=None),
+                mock.patch.dict(
+                    os.environ,
+                    {"VERS_REGISTRY_USERNAME": "ci-bot", "VERS_REGISTRY_PASSWORD": "reg-secret"},
+                ),
+            ):
+                self.assertEqual(vers_ci.main(["build-base", "--repo", str(repo), "--vmm-url", "http://fake"]), 0)
+                self.assertEqual(ingest_calls[0]["username"], "ci-bot")
+                self.assertEqual(ingest_calls[0]["password"], "reg-secret")
+                self.assertEqual(ingest_calls[0]["size_mib"], 2048)
+
+                # Concurrent 409 already-building polls until ready and reuses same-digest base.
+                state["mode"] = "conflict"
+                state["polls"] = 1
+                self.assertEqual(vers_ci.main(["run", "--repo", str(repo), "--vmm-url", "http://fake"]), 0)
+                self.assertIsNotNone(vmm.create_calls[1]["snapshot"])
+
+                # Rolled digest forces a clean boot instead of reusing stale base snapshot.
+                state["mode"] = "ready"
+                state["digest"] = "sha256:bbbb"
+                before = len(vmm.create_calls)
+                self.assertEqual(vers_ci.main(["run", "--repo", str(repo), "--vmm-url", "http://fake"]), 0)
+                self.assertIsNone(vmm.create_calls[before]["snapshot"])
+                self.assertEqual(vmm.create_calls[before]["template"], "oci-py")
+
+    def test_inspect_and_check_with_capabilities_and_fallback(self) -> None:
+        caps_payload = {
+            "ok": True,
+            "compute": {
+                "ram_mib": 2048,
+                "vcpus": 2,
+                "min_overlay_mb": 16,
+                "max_overlay_mb": 1024,
+                "max_dirty_disk_mib": 256,
+                "max_tenant_sandboxes": 16,
+            },
+            "rate_limits": {"max_in_flight": 16, "rps": 200, "burst": 400},
+            "templates": {
+                "oci_ingest_enabled": True,
+                "max_size_mib": 4096,
+                "available": [{"name": "default", "status": "ready"}, {"name": "py-ci", "status": "ready"}],
+            },
+        }
+        fallback = {"on": False}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                routes = {
+                    "/v1/templates": (200, {"ok": True, "templates": caps_payload["templates"]["available"]}),
+                    "/healthz": (200, {"ok": True, "ram_mib": 2048, "overlay_mb": 1024}),
+                }
+                if self.path == "/v1/capabilities" and not fallback["on"]:
+                    code, data = 200, caps_payload
+                else:
+                    code, data = routes.get(self.path, (404, {"ok": False, "error": "not found"}))
+                body = json.dumps(data).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(vers_ci.main(["inspect", "--vmm-url", url]), 0)
+            self.assertEqual(json.loads(buf.getvalue())["compute"]["max_overlay_mb"], 1024)
+
+            fallback["on"] = True
+            buf_fb = io.StringIO()
+            with contextlib.redirect_stdout(buf_fb):
+                self.assertEqual(vers_ci.main(["inspect", "--vmm-url", url]), 0)
+            self.assertTrue(json.loads(buf_fb.getvalue())["fallback"])
+            fallback["on"] = False
+
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = pathlib.Path(tmp) / "repo"
+                repo.mkdir()
+                git(repo, "init", "-q")
+                git(repo, "config", "user.email", "ci@example.com")
+                git(repo, "config", "user.name", "CI")
+                write(repo, "tests/test_a.py", "def test_a(): assert True\n")
+                write(
+                    repo,
+                    "vers-ci.toml",
+                    'project = "chk"\ntemplate = "py-ci"\n[test]\npattern = "tests/test_*.py"\n'
+                    'command = "pytest {file}"\nconcurrency = 8\n[sandbox]\noverlay_mb = 512\n',
+                )
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "init")
+
+                buf_ok = io.StringIO()
+                with contextlib.redirect_stdout(buf_ok):
+                    self.assertEqual(vers_ci.main(["check", "--repo", str(repo), "--vmm-url", url]), 0)
+                self.assertTrue(json.loads(buf_ok.getvalue())["ok"])
+
+                write(
+                    repo,
+                    "vers-ci.toml",
+                    'project = "chk"\ntemplate = "py-ci"\n[test]\npattern = "tests/test_*.py"\n'
+                    'command = "pytest {file}"\nconcurrency = 12\n[sandbox]\noverlay_mb = 2048\n',
+                )
+                buf_bad = io.StringIO()
+                with contextlib.redirect_stdout(buf_bad):
+                    self.assertEqual(vers_ci.main(["check", "--repo", str(repo), "--vmm-url", url]), 1)
+                rep = json.loads(buf_bad.getvalue())
+                self.assertTrue(any("max_overlay_mb" in e for e in rep["errors"]))
+                self.assertTrue(any("max_in_flight" in w for w in rep["warnings"]))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

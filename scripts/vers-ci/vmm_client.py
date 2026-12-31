@@ -101,6 +101,36 @@ class VmmClient:
         _, data = self.request_json("GET", "/healthz", timeout=10.0)
         return data
 
+    def capabilities(self) -> dict[str, Any]:
+        _, data = self.request_json("GET", "/v1/capabilities", timeout=15.0)
+        return data
+
+    def list_templates(self) -> list[dict[str, Any]]:
+        _, data = self.request_json("GET", "/v1/templates", timeout=15.0)
+        return list(data.get("templates", []))
+
+    def get_template(self, name: str) -> dict[str, Any]:
+        _, data = self.request_json("GET", f"/v1/templates/{urllib.parse.quote(name, safe='')}", timeout=15.0)
+        return data.get("template", data)
+
+    def ingest_template(
+        self,
+        *,
+        name: str,
+        image: str,
+        size_mib: int | None = None,
+        username: str | None = None,
+        password: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"name": name, "image": image}
+        if size_mib is not None:
+            payload["size_mib"] = size_mib
+        if username and password:
+            payload["username"] = username
+            payload["password"] = password
+        _, data = self.request_json("POST", "/v1/templates", payload, timeout=60.0)
+        return data.get("template", data)
+
     def list_snapshots(self) -> list[dict[str, Any]]:
         _, data = self.request_json("GET", "/v1/snapshots", timeout=15.0)
         return list(data.get("snapshots", []))

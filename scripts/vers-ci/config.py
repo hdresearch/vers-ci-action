@@ -28,12 +28,12 @@ DEFAULT_AUTO_CACHE_GLOBS = [
 ]
 VALID_PRESETS = ("generic",)
 VALID_JUNIT_FORMATS = ("auto", "bun", "pytest", "generic")
-VALID_TEMPLATE_FORMATS = ("erofs", "ext4")
 
 _TOP_KEYS = {
     "project",
     "template",
     "image",
+    "image_size_mib",
     "preset",
     "setup",
     "base",
@@ -42,15 +42,6 @@ _TOP_KEYS = {
     "sandbox",
     "snapshots",
 }
-_TEMPLATE_KEYS = {
-    "name",
-    "image",
-    "size_mib",
-    "format",
-    "force_rebuild",
-    "ingest_timeout_secs",
-}
-_TEMPLATE_FORBIDDEN_CRED_KEYS = {"username", "password", "auth"}
 _BASE_KEYS = {"cache_globs", "setup_cmd", "env"}
 _PR_KEYS = {"prep_cmd", "prep_watch_globs", "env"}
 _TEST_KEYS = {
@@ -111,22 +102,13 @@ class SnapshotsConfig:
 
 
 @dataclasses.dataclass
-class TemplateIngestConfig:
-    name: str
-    image: str
-    size_mib: int | None = None
-    format: str | None = None
-    force_rebuild: bool = False
-    ingest_timeout_secs: int = 600
-
-
-@dataclasses.dataclass
 class VersCiConfig:
     config_path: pathlib.Path | None = None
     from_file: bool = False
     project: str = "default"
     template: str | None = None
-    template_ingest: TemplateIngestConfig | None = None
+    image: str | None = None
+    image_size_mib: int | None = None
     preset: str = "generic"
     base: BaseConfig = dataclasses.field(default_factory=BaseConfig)
     pr: PrConfig = dataclasses.field(default_factory=PrConfig)
@@ -134,22 +116,19 @@ class VersCiConfig:
     sandbox: SandboxConfig = dataclasses.field(default_factory=SandboxConfig)
     snapshots: SnapshotsConfig = dataclasses.field(default_factory=SnapshotsConfig)
 
+    def effective_template(self) -> str | None:
+        return _resolve_image_template_name(self.project, self.template) if self.image else self.template
+
 
 def _sanitize_project_name(raw: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw.strip()).strip("-")
     return cleaned or "default"
 
 
-def _default_ingest_template_name(project: str) -> str:
-    candidate = re.sub(r"[^A-Za-z0-9._-]+", "-", f"vers-ci-{project}").strip("-.")
-    if not candidate or not candidate[0].isalnum():
-        candidate = f"vers-ci-{candidate or 'default'}"
-    return candidate[:64]
-
-
-def _validate_ingest_template_name(name: str) -> str:
+def _resolve_image_template_name(project: str, template: str | None) -> str:
+    name = template or re.sub(r"[^A-Za-z0-9._-]+", "-", f"vers-ci-{project}").strip("-.")[:64]
     if name == "default":
-        raise ConfigError("template.name cannot be 'default' when ingesting an OCI image")
+        raise ConfigError("template cannot be 'default' when `image` is set")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
         raise ConfigError(
             f"Invalid template name {name!r}; must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}"
@@ -321,62 +300,13 @@ def load_config(repo_dir: pathlib.Path, config_path: str | pathlib.Path | None =
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", project):
         raise ConfigError(f"Invalid project name in config: {project!r}")
 
-    top_image = _as_opt_str(raw, "image", "image")
-    raw_template = raw.get("template")
-    template: str | None = None
-    template_ingest: TemplateIngestConfig | None = None
-
-    if isinstance(raw_template, dict):
-        cred_keys = sorted(set(raw_template.keys()) & _TEMPLATE_FORBIDDEN_CRED_KEYS)
-        if cred_keys:
-            raise ConfigError(
-                f"[template] must not contain registry credentials ({', '.join(cred_keys)}); "
-                "pass them via VERS_REGISTRY_USERNAME / VERS_REGISTRY_PASSWORD or action inputs"
-            )
-        _check_keys("[template]", raw_template, _TEMPLATE_KEYS)
-        tbl_name = _as_opt_str(raw_template, "name", "template.name")
-        tbl_image = _as_opt_str(raw_template, "image", "template.image")
-        if top_image is not None and tbl_image is not None:
-            raise ConfigError("Specify either top-level `image` or `[template].image`, not both")
-        chosen_image = top_image if top_image is not None else tbl_image
-        size_mib = _as_pos_int(raw_template, "size_mib", "template.size_mib", None)
-        fmt = _as_opt_str(raw_template, "format", "template.format")
-        if fmt is not None and fmt not in VALID_TEMPLATE_FORMATS:
-            raise ConfigError(
-                f"Invalid template.format {fmt!r}; expected one of: {', '.join(VALID_TEMPLATE_FORMATS)}"
-            )
-        force_rebuild = _as_bool(raw_template, "force_rebuild", "template.force_rebuild", False)
-        ingest_timeout_secs = (
-            _as_pos_int(raw_template, "ingest_timeout_secs", "template.ingest_timeout_secs", 600)
-            or 600
-        )
-        if chosen_image is not None:
-            resolved_name = _validate_ingest_template_name(
-                tbl_name or _default_ingest_template_name(project)
-            )
-            template = resolved_name
-            template_ingest = TemplateIngestConfig(
-                name=resolved_name,
-                image=chosen_image,
-                size_mib=size_mib,
-                format=fmt,
-                force_rebuild=force_rebuild,
-                ingest_timeout_secs=ingest_timeout_secs,
-            )
-        else:
-            if size_mib is not None or fmt is not None or force_rebuild:
-                raise ConfigError(
-                    "[template].size_mib, format, and force_rebuild require `image` or `[template].image`"
-                )
-            template = tbl_name
-    else:
-        template = _as_opt_str(raw, "template", "template")
-        if top_image is not None:
-            resolved_name = _validate_ingest_template_name(
-                template or _default_ingest_template_name(project)
-            )
-            template = resolved_name
-            template_ingest = TemplateIngestConfig(name=resolved_name, image=top_image)
+    template = _as_opt_str(raw, "template", "template")
+    image = _as_opt_str(raw, "image", "image")
+    image_size_mib = _as_pos_int(raw, "image_size_mib", "image_size_mib", None)
+    if image_size_mib is not None and image is None:
+        raise ConfigError("image_size_mib requires `image`")
+    if image is not None:
+        _resolve_image_template_name(project, template)
 
     base_tbl = _as_table(raw, "base")
     _check_keys("[base]", base_tbl, _BASE_KEYS)
@@ -459,7 +389,8 @@ def load_config(repo_dir: pathlib.Path, config_path: str | pathlib.Path | None =
         from_file=True,
         project=project,
         template=template,
-        template_ingest=template_ingest,
+        image=image,
+        image_size_mib=image_size_mib,
         preset=preset,
         base=base_cfg,
         pr=pr_cfg,
@@ -473,9 +404,6 @@ def apply_cli_overrides(cfg: VersCiConfig, args: argparse.Namespace) -> VersCiCo
     """Apply explicitly supplied CLI flags on top of `cfg` (CLI always wins over `vers-ci.toml`)."""
     out = dataclasses.replace(
         cfg,
-        template_ingest=(
-            dataclasses.replace(cfg.template_ingest) if cfg.template_ingest is not None else None
-        ),
         base=dataclasses.replace(cfg.base, cache_globs=list(cfg.base.cache_globs), env=dict(cfg.base.env)),
         pr=dataclasses.replace(
             cfg.pr, prep_watch_globs=list(cfg.pr.prep_watch_globs), env=dict(cfg.pr.env)
@@ -489,37 +417,11 @@ def apply_cli_overrides(cfg: VersCiConfig, args: argparse.Namespace) -> VersCiCo
         out.project = args.project
     if getattr(args, "template", None) is not None:
         out.template = args.template
-        if out.template_ingest is not None:
-            out.template_ingest.name = _validate_ingest_template_name(args.template)
-
     cli_image = getattr(args, "image", None)
     if cli_image is not None and cli_image.strip():
-        resolved_name = _validate_ingest_template_name(
-            out.template or _default_ingest_template_name(out.project)
-        )
-        out.template = resolved_name
-        if out.template_ingest is None:
-            out.template_ingest = TemplateIngestConfig(name=resolved_name, image=cli_image.strip())
-        else:
-            out.template_ingest.name = resolved_name
-            out.template_ingest.image = cli_image.strip()
-
-    if getattr(args, "template_size_mib", None) is not None:
-        if args.template_size_mib < 1:
-            raise ConfigError("--template-size-mib must be >= 1")
-        if out.template_ingest is None:
-            raise ConfigError("--template-size-mib requires `image` / `--image`")
-        out.template_ingest.size_mib = args.template_size_mib
-    if getattr(args, "template_format", None) is not None:
-        if args.template_format not in VALID_TEMPLATE_FORMATS:
-            raise ConfigError(f"Invalid --template-format {args.template_format!r}")
-        if out.template_ingest is None:
-            raise ConfigError("--template-format requires `image` / `--image`")
-        out.template_ingest.format = args.template_format
-    if getattr(args, "force_rebuild_template", False):
-        if out.template_ingest is None:
-            raise ConfigError("--force-rebuild-template requires `image` / `--image`")
-        out.template_ingest.force_rebuild = True
+        out.image = cli_image.strip()
+    if out.image is not None:
+        _resolve_image_template_name(out.project, out.template)
 
     if getattr(args, "setup_cmd", None) is not None:
         out.base.setup_cmd = args.setup_cmd

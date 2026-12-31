@@ -31,7 +31,7 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from config import ConfigError, TemplateIngestConfig, VersCiConfig, apply_cli_overrides, load_config
+from config import ConfigError, VersCiConfig, apply_cli_overrides, load_config
 from junit import format_markdown_summary, summarize_latencies, write_junit_xml
 from repo_tree import Tree, checkout_tree, select, tree_digest, write_bundle
 from vmm_client import VmmClient, VmmError
@@ -102,7 +102,7 @@ def compute_cache_key(
     matched_cache = select(tree, cache_globs or [])
     bake_prep = bool(prep_cmd and prep_watch_globs)
     matched_prep = select(tree, prep_watch_globs or []) if bake_prep else {}
-    components: list[Any] = [
+    parts: list[Any] = [
         extra_salt,
         "generic",
         daemon_digest(),
@@ -115,8 +115,8 @@ def compute_cache_key(
         tree_digest(matched_prep) if bake_prep else "",
     ]
     if template_image:
-        components.extend([template_image, template_digest or ""])
-    digest = hashlib.sha256(json.dumps(components).encode()).hexdigest()
+        parts.extend([template_image, template_digest or ""])
+    digest = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
     return {
         "cache_key": digest[:16],
         "sha256": digest,
@@ -131,17 +131,13 @@ def _resolve_config(args: argparse.Namespace) -> VersCiConfig:
 
 
 def _cache_key_from_args(
-    args: argparse.Namespace,
-    tree: Tree,
-    cfg: VersCiConfig,
-    *,
-    template_digest: str | None = None,
+    args: argparse.Namespace, tree: Tree, cfg: VersCiConfig, *, template_digest: str | None = None
 ) -> dict[str, Any]:
     return compute_cache_key(
         tree,
         cfg.base.cache_globs,
-        template=cfg.template,
-        template_image=cfg.template_ingest.image if cfg.template_ingest else None,
+        template=cfg.effective_template(),
+        template_image=cfg.image,
         template_digest=template_digest,
         setup_cmd=cfg.base.setup_cmd,
         setup_env=cfg.base.env,
@@ -152,109 +148,67 @@ def _cache_key_from_args(
     )
 
 
-def ensure_template_ready(
-    client: VmmClient,
-    ingest_cfg: TemplateIngestConfig,
-    *,
-    registry_username: str | None = None,
-    registry_password: str | None = None,
-    stage: str = "base",
-) -> dict[str, Any]:
-    """Ensure an OCI-backed Burst template is ingested and ready before booting sandboxes."""
-    if stage != "base" and not ingest_cfg.force_rebuild:
-        try:
-            existing = client.get_template(ingest_cfg.name)
-            if (
-                existing.get("status") == "ready"
-                and existing.get("image") == ingest_cfg.image
-            ):
-                print(
-                    f"[template] Using ready template {ingest_cfg.name!r} "
-                    f"(image={ingest_cfg.image}, digest={existing.get('manifest_digest') or 'n/a'})",
-                    flush=True,
-                )
-                return existing
-        except VmmError as exc:
-            if exc.status != 404:
-                raise
-
+def ensure_template_ready(client: VmmClient, cfg: VersCiConfig) -> str | None:
+    """Ingest `cfg.image` via `POST /v1/templates` if configured and return its content digest."""
+    name = cfg.effective_template()
+    if not cfg.image or not name:
+        return None
     t0 = time.monotonic()
-    print(
-        f"[template] Ensuring OCI template {ingest_cfg.name!r} from {ingest_cfg.image}...",
-        flush=True,
-    )
-    rec = client.ingest_template(
-        name=ingest_cfg.name,
-        image=ingest_cfg.image,
-        size_mib=ingest_cfg.size_mib,
-        fmt=ingest_cfg.format,
-        force_rebuild=ingest_cfg.force_rebuild,
-        username=registry_username or None,
-        password=registry_password or None,
-    )
-    status = str(rec.get("status") or "").lower()
-    if status == "ready":
-        print(
-            f"[template] Template {ingest_cfg.name!r} ready "
-            f"(digest={rec.get('manifest_digest') or 'n/a'})",
-            flush=True,
+    print(f"[template] Ensuring {name!r} from {cfg.image}...", flush=True)
+    try:
+        rec = client.ingest_template(
+            name=name,
+            image=cfg.image,
+            size_mib=cfg.image_size_mib,
+            username=os.environ.get("VERS_REGISTRY_USERNAME") or None,
+            password=os.environ.get("VERS_REGISTRY_PASSWORD") or None,
         )
-        return rec
-    if status == "failed":
-        raise VmmError(
-            f"Template {ingest_cfg.name!r} ingestion failed: {rec.get('error') or 'unknown error'}"
-        )
+    except VmmError as exc:
+        if exc.status != 409:
+            raise
+        # Another concurrent run is already building this template; poll until ready.
+        rec = {"status": "building"}
 
-    deadline = t0 + float(ingest_cfg.ingest_timeout_secs)
-    poll_interval = 1.0
+    deadline = t0 + float(cfg.sandbox.prepare_timeout_secs)
+    interval = 1.0
     while True:
-        if time.monotonic() >= deadline:
-            raise VmmError(
-                f"Template {ingest_cfg.name!r} did not finish ingesting within "
-                f"{ingest_cfg.ingest_timeout_secs}s (last status={status!r})"
-            )
-        time.sleep(poll_interval)
-        poll_interval = min(poll_interval * 1.5, 5.0)
-        rec = client.get_template(ingest_cfg.name)
         status = str(rec.get("status") or "").lower()
         if status == "ready":
-            elapsed = time.monotonic() - t0
+            digest = rec.get("manifest_digest") or rec.get("blob_sha256")
             print(
-                f"[template] Template {ingest_cfg.name!r} ingested in {elapsed:.1f}s "
-                f"(digest={rec.get('manifest_digest') or 'n/a'})",
+                f"[template] {name!r} ready in {time.monotonic() - t0:.1f}s (digest={digest or 'n/a'})",
                 flush=True,
             )
-            return rec
+            return str(digest) if digest else None
         if status == "failed":
-            raise VmmError(
-                f"Template {ingest_cfg.name!r} ingestion failed: {rec.get('error') or 'unknown error'}"
-            )
+            raise VmmError(f"Template {name!r} ingestion failed: {rec.get('error') or 'unknown error'}")
+        if time.monotonic() >= deadline:
+            raise VmmError(f"Template {name!r} timed out after {cfg.sandbox.prepare_timeout_secs}s")
+        time.sleep(interval)
+        interval = min(interval * 1.5, 5.0)
+        rec = client.get_template(name)
 
 
-def fetch_capabilities_or_fallback(client: VmmClient) -> tuple[dict[str, Any], bool]:
+def fetch_capabilities(client: VmmClient) -> dict[str, Any]:
     """Query `GET /v1/capabilities`, falling back to `/v1/templates` + `/healthz` on older servers."""
     try:
-        return client.capabilities(), False
+        return client.capabilities()
     except VmmError as exc:
         if exc.status not in (404, 405, 501):
             raise
-
-    templates: list[dict[str, Any]] = []
+    templates = []
     try:
         templates = client.list_templates()
     except VmmError:
         pass
-
     hz: dict[str, Any] = {}
     try:
         hz = client.healthz()
     except VmmError:
         pass
-
-    compute: dict[str, Any] | None = None
-    if any(k in hz for k in ("ram_mib", "vcpus", "overlay_mb", "max_dirty_disk_mib")):
-        overlay_mb = hz.get("overlay_mb")
-        compute = {
+    overlay_mb = hz.get("overlay_mb")
+    compute = (
+        {
             "ram_mib": hz.get("ram_mib"),
             "vcpus": hz.get("vcpus"),
             "min_overlay_mb": min(16, overlay_mb) if isinstance(overlay_mb, int) else None,
@@ -262,18 +216,17 @@ def fetch_capabilities_or_fallback(client: VmmClient) -> tuple[dict[str, Any], b
             "max_dirty_disk_mib": hz.get("max_dirty_disk_mib"),
             "max_session_ram_mib": hz.get("max_session_ram_mib"),
             "max_tenant_snapshot_ram_mib": hz.get("max_tenant_snapshot_ram_mib"),
-            "max_tenant_sandboxes": None,
-            "max_tenant_snapshots": None,
         }
+        if any(k in hz for k in ("ram_mib", "vcpus", "overlay_mb", "max_dirty_disk_mib"))
+        else None
+    )
     return {
         "ok": True,
+        "fallback": True,
         "compute": compute,
         "rate_limits": None,
-        "templates": {
-            "oci_ingest_enabled": None,
-            "available": templates,
-        },
-    }, True
+        "templates": {"oci_ingest_enabled": None, "available": templates},
+    }
 
 
 def sync_guest(
@@ -474,7 +427,7 @@ def snapshot_synced_guest(
     from_rootfs = sbx is None
     if sbx is None:
         sbx = start(
-            template=cfg.template,
+            template=cfg.effective_template(),
             overlay_mb=cfg.sandbox.overlay_mb,
             command=build_generic_daemon_command(guest_port),
         )
@@ -607,27 +560,12 @@ def cmd_build_base(args: argparse.Namespace) -> int:
     cfg = _resolve_config(args)
     tree = checkout_tree(pathlib.Path(args.repo).resolve())
     client = VmmClient(args.vmm_url, api_key=args.api_key, prefer_direct_tap=args.prefer_direct_tap)
-    template_rec: dict[str, Any] | None = None
-    template_digest: str | None = None
-    if cfg.template_ingest is not None:
-        template_rec = ensure_template_ready(
-            client,
-            cfg.template_ingest,
-            registry_username=os.environ.get("VERS_REGISTRY_USERNAME") or None,
-            registry_password=os.environ.get("VERS_REGISTRY_PASSWORD") or None,
-            stage="base",
-        )
-        template_digest = template_rec.get("manifest_digest") or template_rec.get("blob_sha256")
+    template_digest = ensure_template_ready(client, cfg)
     key_info = _cache_key_from_args(args, tree, cfg, template_digest=template_digest)
     res = build_base_snapshot(client, args, tree, key_info["cache_key"], cfg=cfg)
     res["cache_key_info"] = key_info
     res["project"] = cfg.project
-    res["template"] = cfg.template
-    if template_rec is not None:
-        res["template_record"] = {
-            k: template_rec.get(k)
-            for k in ("name", "image", "status", "manifest_digest", "blob_sha256", "size_mib")
-        }
+    res["template"] = cfg.effective_template()
     if args.out:
         out_path = pathlib.Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -794,17 +732,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             if not select(tree, [pat]):
                 print(f"[run] Warning: test pattern {pat!r} matched 0 files", file=sys.stderr, flush=True)
 
-    template_digest: str | None = None
-    if cfg.template_ingest is not None:
-        template_rec = ensure_template_ready(
-            client,
-            cfg.template_ingest,
-            registry_username=os.environ.get("VERS_REGISTRY_USERNAME") or None,
-            registry_password=os.environ.get("VERS_REGISTRY_PASSWORD") or None,
-            stage="pr",
-        )
-        template_digest = template_rec.get("manifest_digest") or template_rec.get("blob_sha256")
-
+    template_digest = ensure_template_ready(client, cfg)
     key_info = _cache_key_from_args(args, tree, cfg, template_digest=template_digest)
     base_name = _base_prefix(cfg.project) + key_info["cache_key"]
     base_snap_id = args.base_snapshot
@@ -895,7 +823,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     report = {
         "summary_title": f"vers-ci Test Summary ({cfg.project})",
         "project": cfg.project,
-        "template": cfg.template,
+        "template": cfg.effective_template(),
         "summary": {
             "all_passed": all_passed,
             "files_total": len(results),
@@ -956,64 +884,9 @@ def cmd_list_snapshots(args: argparse.Namespace) -> int:
 
 def cmd_inspect(args: argparse.Namespace) -> int:
     if not args.vmm_url:
-        raise ConfigError("Pass --vmm-url or set VERS_VMM_URL to inspect an endpoint")
-    client = VmmClient(args.vmm_url, api_key=args.api_key)
-    caps, used_fallback = fetch_capabilities_or_fallback(client)
-    if args.json:
-        out = dict(caps)
-        if used_fallback:
-            out["fallback"] = True
-        print(json.dumps(out, indent=2))
-        return 0
-
-    print(f"Endpoint: {args.vmm_url}")
-    if used_fallback:
-        print("  (Note: endpoint does not expose /v1/capabilities; showing partial fallback info)")
-    comp = caps.get("compute")
-    if isinstance(comp, dict):
-        print("Compute ceilings:")
-        print(
-            f"  ram_mib={comp.get('ram_mib')} vcpus={comp.get('vcpus')} "
-            f"overlay_mb={comp.get('min_overlay_mb')}..{comp.get('max_overlay_mb')} "
-            f"max_dirty_disk_mib={comp.get('max_dirty_disk_mib')}"
-        )
-        print(
-            f"  max_session_ram_mib={comp.get('max_session_ram_mib')} "
-            f"max_tenant_snapshot_ram_mib={comp.get('max_tenant_snapshot_ram_mib')} "
-            f"max_tenant_sandboxes={comp.get('max_tenant_sandboxes')} "
-            f"max_tenant_snapshots={comp.get('max_tenant_snapshots')}"
-        )
-    rl = caps.get("rate_limits")
-    if isinstance(rl, dict):
-        print(
-            f"Rate limits: max_in_flight={rl.get('max_in_flight')} "
-            f"rps={rl.get('rps')} burst={rl.get('burst')}"
-        )
-    tmpls = caps.get("templates") or {}
-    if isinstance(tmpls, dict):
-        oci_en = tmpls.get("oci_ingest_enabled")
-        print(
-            f"Templates: oci_ingest_enabled={oci_en} "
-            f"default_format={tmpls.get('default_format')} "
-            f"size_mib={tmpls.get('min_size_mib')}..{tmpls.get('max_size_mib')} "
-            f"max_per_tenant={tmpls.get('max_templates_per_tenant')}"
-        )
-        avail = tmpls.get("available") or []
-        if avail:
-            for item in avail:
-                name = item.get("name", "?")
-                status = item.get("status", "ready")
-                extras = []
-                if item.get("image"):
-                    extras.append(f"image={item['image']}")
-                if item.get("size_mib"):
-                    extras.append(f"size_mib={item['size_mib']}")
-                if item.get("format"):
-                    extras.append(f"format={item['format']}")
-                suffix = f" ({', '.join(extras)})" if extras else ""
-                print(f"  - {name} [{status}]{suffix}")
-        else:
-            print("  (none)")
+        raise ConfigError("Pass --vmm-url or set VERS_VMM_URL")
+    caps = fetch_capabilities(VmmClient(args.vmm_url, api_key=args.api_key))
+    print(json.dumps(caps, indent=2))
     return 0
 
 
@@ -1022,130 +895,67 @@ def cmd_check(args: argparse.Namespace) -> int:
     cfg = _resolve_config(args)
     tree = checkout_tree(repo_dir)
     key_info = _cache_key_from_args(args, tree, cfg)
-
     errors: list[str] = []
     warnings: list[str] = []
 
     if cfg.test.command is None:
-        errors.append("No test command configured (set `test` or `[test].command` in vers-ci.toml)")
-
-    files: list[str] = []
+        errors.append("No test command configured (set `test` or `[test].command`)")
+    files = discover_test_files(repo_dir, patterns=cfg.test.patterns, tree=tree) if cfg.test.patterns else []
     if not cfg.test.patterns:
         errors.append("No test file pattern configured or inferred (set `[test].pattern`)")
-    else:
-        files = discover_test_files(repo_dir, patterns=cfg.test.patterns, tree=tree)
-        if not files:
-            errors.append(f"No test files matched patterns: {cfg.test.patterns}")
-        elif not cfg.test.patterns_inferred and len(cfg.test.patterns) > 1:
-            for pat in cfg.test.patterns:
-                if not select(tree, [pat]):
-                    warnings.append(f"Explicit test pattern {pat!r} matched 0 files")
+    elif not files:
+        errors.append(f"No test files matched patterns: {cfg.test.patterns}")
+    elif not cfg.test.patterns_inferred and len(cfg.test.patterns) > 1:
+        for pat in cfg.test.patterns:
+            if not select(tree, [pat]):
+                warnings.append(f"Explicit test pattern {pat!r} matched 0 files")
 
-    caps: dict[str, Any] | None = None
-    used_fallback = False
     vmm_url = (args.vmm_url or "").strip()
     if vmm_url:
-        client = VmmClient(vmm_url, api_key=args.api_key)
-        caps, used_fallback = fetch_capabilities_or_fallback(client)
-        comp = caps.get("compute") if isinstance(caps, dict) else None
-        rl = caps.get("rate_limits") if isinstance(caps, dict) else None
-        tmpls = caps.get("templates") if isinstance(caps, dict) else None
-
-        if isinstance(comp, dict):
-            max_overlay = comp.get("max_overlay_mb")
-            if cfg.sandbox.overlay_mb is not None and isinstance(max_overlay, int):
-                if cfg.sandbox.overlay_mb > max_overlay:
-                    errors.append(
-                        f"sandbox.overlay_mb ({cfg.sandbox.overlay_mb}) exceeds endpoint "
-                        f"max_overlay_mb ({max_overlay}); requests above {max_overlay} MiB are clamped"
-                    )
-            max_dirty = comp.get("max_dirty_disk_mib")
-            if cfg.sandbox.max_dirty_disk_mib is not None and isinstance(max_dirty, int) and max_dirty > 0:
-                if cfg.sandbox.max_dirty_disk_mib > max_dirty:
-                    warnings.append(
-                        f"sandbox.max_dirty_disk_mib ({cfg.sandbox.max_dirty_disk_mib}) exceeds "
-                        f"endpoint max_dirty_disk_mib ({max_dirty})"
-                    )
-            max_sbx = comp.get("max_tenant_sandboxes")
-            if isinstance(max_sbx, int) and max_sbx > 0 and cfg.test.concurrency > max_sbx:
-                warnings.append(
-                    f"test.concurrency ({cfg.test.concurrency}) exceeds endpoint "
-                    f"max_tenant_sandboxes ({max_sbx})"
+        caps = fetch_capabilities(VmmClient(vmm_url, api_key=args.api_key))
+        comp = caps.get("compute") or {}
+        rl = caps.get("rate_limits") or {}
+        tmpls = caps.get("templates") or {}
+        if cfg.sandbox.overlay_mb and isinstance(comp.get("max_overlay_mb"), int):
+            if cfg.sandbox.overlay_mb > comp["max_overlay_mb"]:
+                errors.append(
+                    f"sandbox.overlay_mb ({cfg.sandbox.overlay_mb}) > max_overlay_mb ({comp['max_overlay_mb']})"
                 )
-
-        if isinstance(rl, dict):
-            max_if = rl.get("max_in_flight")
-            if isinstance(max_if, int) and max_if > 0 and cfg.test.concurrency * 2 > max_if:
+        if cfg.sandbox.max_dirty_disk_mib and isinstance(comp.get("max_dirty_disk_mib"), int) and comp["max_dirty_disk_mib"] > 0:
+            if cfg.sandbox.max_dirty_disk_mib > comp["max_dirty_disk_mib"]:
                 warnings.append(
-                    f"test.concurrency ({cfg.test.concurrency}) may hit rate_limits.max_in_flight "
-                    f"({max_if}); recommended max_in_flight >= 2 * concurrency"
+                    f"sandbox.max_dirty_disk_mib ({cfg.sandbox.max_dirty_disk_mib}) > max_dirty_disk_mib ({comp['max_dirty_disk_mib']})"
                 )
+        if isinstance(comp.get("max_tenant_sandboxes"), int) and 0 < comp["max_tenant_sandboxes"] < cfg.test.concurrency:
+            warnings.append(
+                f"test.concurrency ({cfg.test.concurrency}) > max_tenant_sandboxes ({comp['max_tenant_sandboxes']})"
+            )
+        if isinstance(rl.get("max_in_flight"), int) and 0 < rl["max_in_flight"] < cfg.test.concurrency * 2:
+            warnings.append(
+                f"test.concurrency ({cfg.test.concurrency}) may hit rate_limits.max_in_flight ({rl['max_in_flight']})"
+            )
+        if cfg.image:
+            if tmpls.get("oci_ingest_enabled") is False:
+                errors.append("`image` is set, but endpoint reports oci_ingest_enabled=false")
+            if cfg.image_size_mib and isinstance(tmpls.get("max_size_mib"), int) and cfg.image_size_mib > tmpls["max_size_mib"]:
+                errors.append(f"image_size_mib ({cfg.image_size_mib}) > max_size_mib ({tmpls['max_size_mib']})")
+        elif cfg.template:
+            avail = {t.get("name") for t in (tmpls.get("available") or []) if isinstance(t, dict)}
+            if avail and cfg.template not in avail:
+                warnings.append(f"template {cfg.template!r} not in endpoint templates ({sorted(n for n in avail if n)})")
 
-        if isinstance(tmpls, dict):
-            if cfg.template_ingest is not None:
-                if tmpls.get("oci_ingest_enabled") is False:
-                    errors.append(
-                        "vers-ci.toml configures OCI image ingestion, but endpoint reports "
-                        "oci_ingest_enabled=false"
-                    )
-                max_sz = tmpls.get("max_size_mib")
-                if (
-                    cfg.template_ingest.size_mib is not None
-                    and isinstance(max_sz, int)
-                    and cfg.template_ingest.size_mib > max_sz
-                ):
-                    errors.append(
-                        f"template.size_mib ({cfg.template_ingest.size_mib}) exceeds endpoint "
-                        f"max_size_mib ({max_sz})"
-                    )
-            elif cfg.template:
-                avail_names = {
-                    str(t.get("name"))
-                    for t in (tmpls.get("available") or [])
-                    if isinstance(t, dict) and t.get("name")
-                }
-                if avail_names and cfg.template not in avail_names:
-                    warnings.append(
-                        f"template {cfg.template!r} not listed in endpoint available templates "
-                        f"({sorted(avail_names)})"
-                    )
-
-    ok = (len(errors) == 0) and (not args.strict or len(warnings) == 0)
-    report: dict[str, Any] = {
+    ok = not errors and (not args.strict or not warnings)
+    report = {
         "ok": ok,
-        "config_path": str(cfg.config_path) if cfg.config_path else None,
         "project": cfg.project,
-        "template": cfg.template,
-        "template_image": cfg.template_ingest.image if cfg.template_ingest else None,
+        "template": cfg.effective_template(),
+        "image": cfg.image,
         "cache_key": key_info["cache_key"],
         "files_matched": len(files),
-        "patterns": cfg.test.patterns,
-        "patterns_inferred": cfg.test.patterns_inferred,
-        "concurrency": cfg.test.concurrency,
-        "endpoint_checked": bool(vmm_url),
-        "capabilities_fallback": used_fallback,
         "errors": errors,
         "warnings": warnings,
     }
-    if args.json:
-        print(json.dumps(report, indent=2))
-    else:
-        print(f"Config: {cfg.config_path or '(defaults)'}")
-        print(
-            f"Project: {cfg.project} | Template: {cfg.template or 'default'}"
-            + (f" (image={cfg.template_ingest.image})" if cfg.template_ingest else "")
-        )
-        print(
-            f"Cache key: {key_info['cache_key']} | Matched test files: {len(files)} "
-            f"| Concurrency: {cfg.test.concurrency}"
-        )
-        if vmm_url:
-            print(f"Endpoint checked: {vmm_url}" + (" (fallback)" if used_fallback else ""))
-        for w in warnings:
-            print(f"WARNING: {w}", file=sys.stderr)
-        for e in errors:
-            print(f"ERROR: {e}", file=sys.stderr)
-        print("Result: OK" if ok else "Result: FAILED")
+    print(json.dumps(report, indent=2))
     return 0 if ok else 1
 
 
@@ -1174,9 +984,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_base.add_argument("--api-key", default=os.environ.get("VERS_API_KEY", ""))
     p_base.add_argument("--template", default=None)
     p_base.add_argument("--image", default=None)
-    p_base.add_argument("--template-size-mib", type=int, default=None)
-    p_base.add_argument("--template-format", choices=["erofs", "ext4"], default=None)
-    p_base.add_argument("--force-rebuild-template", action="store_true")
     p_base.add_argument("--guest-port", type=int, default=None)
     p_base.add_argument("--overlay-mb", type=int, default=None)
     p_base.add_argument("--max-dirty-disk-mib", type=int, default=None)
@@ -1198,9 +1005,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--api-key", default=os.environ.get("VERS_API_KEY", ""))
     p_run.add_argument("--template", default=None)
     p_run.add_argument("--image", default=None)
-    p_run.add_argument("--template-size-mib", type=int, default=None)
-    p_run.add_argument("--template-format", choices=["erofs", "ext4"], default=None)
-    p_run.add_argument("--force-rebuild-template", action="store_true")
     p_run.add_argument("--base-snapshot", default=None)
     p_run.add_argument("--project", default=None)
     p_run.add_argument("--prepare-timeout-secs", type=int, default=None)
@@ -1235,30 +1039,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--api-key", default=os.environ.get("VERS_API_KEY", ""))
     p_ls.set_defaults(func=cmd_list_snapshots)
 
-    p_insp = sub.add_parser(
-        "inspect", help="Inspect endpoint compute ceilings, rate limits, and available templates"
-    )
+    p_insp = sub.add_parser("inspect", help="Print endpoint capabilities and templates as JSON")
     p_insp.add_argument("--vmm-url", default=os.environ.get("VERS_VMM_URL", ""))
     p_insp.add_argument("--api-key", default=os.environ.get("VERS_API_KEY", ""))
-    p_insp.add_argument("--json", action="store_true")
     p_insp.set_defaults(func=cmd_inspect)
 
-    p_chk = sub.add_parser(
-        "check",
-        help="Validate vers-ci.toml, test discovery, and (optionally) endpoint ceilings",
-    )
+    p_chk = sub.add_parser("check", help="Validate vers-ci.toml, test discovery, and endpoint ceilings")
     p_chk.add_argument("--repo", default=".")
     p_chk.add_argument("--config", default=None)
     p_chk.add_argument("--vmm-url", default=os.environ.get("VERS_VMM_URL", ""))
     p_chk.add_argument("--api-key", default=os.environ.get("VERS_API_KEY", ""))
-    p_chk.add_argument("--project", default=None)
     p_chk.add_argument("--template", default=None)
     p_chk.add_argument("--image", default=None)
-    p_chk.add_argument("--pattern", action="append", default=[])
-    p_chk.add_argument("--concurrency", type=int, default=None)
     p_chk.add_argument("--salt", default="")
-    p_chk.add_argument("--strict", action="store_true", help="Treat warnings as errors")
-    p_chk.add_argument("--json", action="store_true")
+    p_chk.add_argument("--strict", action="store_true")
     p_chk.set_defaults(func=cmd_check)
 
     return ap

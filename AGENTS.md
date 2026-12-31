@@ -19,13 +19,11 @@ This guide is for AI coding agents integrating `hdresearch/vers-ci-action` into 
 
 ## Step 1: Inspect the endpoint and target repository
 
-If `VERS_VMM_URL` and `VERS_API_KEY` are available, query the endpoint first so you know its exact compute ceilings, rate limits, and available templates instead of guessing:
+If `VERS_VMM_URL` and `VERS_API_KEY` are available, query `GET /v1/capabilities` first so you know the endpoint's exact compute ceilings, rate limits, and available templates instead of guessing:
 
 ```bash
-python3 scripts/vers-ci/vers_ci.py inspect --vmm-url "$VERS_VMM_URL" --json
+python3 scripts/vers-ci/vers_ci.py inspect --vmm-url "$VERS_VMM_URL"
 ```
-
-This calls `GET /v1/capabilities` (falling back to `/v1/templates` + `/healthz` on older servers) and reports `ram_mib`, `max_overlay_mb`, `max_dirty_disk_mib`, `max_tenant_sandboxes`, `rate_limits.max_in_flight`, `templates.oci_ingest_enabled`, `templates.max_size_mib`, and the caller's available templates.
 
 Then inspect the target repository for:
 
@@ -100,12 +98,10 @@ cleanup_pr = true
 
 ### Schema rules and constraints
 
-- **Self-serve OCI images (`image` / `[template]`)**: When a repo needs a custom runtime or large pre-baked dependencies, set top-level `image = "ghcr.io/org/ci-env:tag"` (or an explicit `[template]` table with `name`, `image`, optional `size_mib`, `format = "erofs" | "ext4"`, `force_rebuild`, and `ingest_timeout_secs`). `vers-ci` ingests the image via `POST /v1/templates`, polls until `ready`, and hashes the resolved `manifest_digest` into the base cache key. Pin images by digest (`@sha256:...`) or unique tag (such as commit SHA) so image updates roll base snapshots deterministically.
-- **Registry credentials stay off guests and out of TOML**: Putting `username`, `password`, or `auth` in `[template]` — or `VERS_REGISTRY_PASSWORD` in `[base.env]` / `[pr.env]` — raises `ConfigError`. For private registries, pass `registry-username` and `registry-password` action inputs (or `VERS_REGISTRY_USERNAME` / `VERS_REGISTRY_PASSWORD` env vars).
+- **Self-serve OCI images (`image`)**: Set top-level `image = "ghcr.io/org/ci:tag"` (plus optional `template = "my-name"` and `image_size_mib = 4096`). `vers-ci` calls `POST /v1/templates`, polls until `ready`, and hashes `image` + `manifest_digest` into the base cache key. Pin images by digest (`@sha256:...`) or commit-SHA tag so updates roll base snapshots cleanly. For private registries, pass `registry-username` and `registry-password` action inputs (`VERS_REGISTRY_USERNAME` / `VERS_REGISTRY_PASSWORD` env vars; never in TOML or guest env).
 - **Do not mix shorthand and `[base].setup_cmd`**: Setting both top-level `setup` and `[base].setup_cmd` raises `ConfigError`.
-- **Do not mix top-level `image` and `[template].image`**, and do not set `template.name = "default"` when ingesting an OCI image.
 - **Do not set `[sandbox].ram_mib`**: `vers-vmm` ignores `ram_mib` on `POST /v1/sandboxes`, so `config.py` rejects `sandbox.ram_mib` with `ConfigError`. Guest RAM is configured on the host (`--ram-mib`).
-- **Do not put `VERS_API_KEY` in `[base.env]` or `[pr.env]`**: Rejected with `ConfigError` so API credentials never enter guest VMs.
+- **Do not put `VERS_API_KEY` or `VERS_REGISTRY_PASSWORD` in `[base.env]` or `[pr.env]`**: Rejected with `ConfigError` so credentials never enter guest VMs.
 - **`project` characters**: Must match `[A-Za-z0-9_.-]+`. Isolates base snapshots when multiple repositories share one tenant.
 - **`test.pattern` glob rules**: Accepts a string or list of strings. Supports `**`, `*`, `?`, leading/intermediate `./`, and bracket classes (`[0-9]`, `[!a-z]`). In multi-pattern configs, any pattern matching 0 files prints a warning on stderr.
 - **`test.command` and `{file}` substitution**: Accepts a string or argv list. When no shell metacharacters (`&&`, `||`, `;`, `|`, `>`, `<`, `` ` ``, `$()`, newlines, or leading `VAR=`) appear, the command runs as direct `argv` with `{file}` replaced safely. When shell syntax is present, the daemon runs `bash -c` (or `sh -c`) and passes the path via `$VERS_CI_TEST_FILE`. If `{file}` is omitted, the test file path is appended as the final argument.
@@ -192,37 +188,18 @@ Understand the two modes of `pr.prep_cmd`:
 ### Overlay size, `/tmp`, and self-serve OCI templates
 
 - **`sandbox.overlay_mb` sizes both root overlay and `/tmp`**: `vers-vmm` clamps `overlay_mb` to `16..=4096` MiB (further capped by the host's `--overlay-mb`, default `256`) and mounts `/tmp` tmpfs at `max(overlay_mb, 256)` MiB. Guest RAM does not control `/tmp` size.
-- **Large dependency trees (> ~1–2 GiB)**: Do not install gigabytes of `node_modules` or `.venv` into the runtime overlay on every cache miss. Instead, build an OCI image containing the pre-baked dependencies (plus `python3` on `PATH` for `guest_daemon.py` and any required services such as Postgres) and point `vers-ci.toml` at it via `[template]`:
-  ```toml
-  [template]
-  name = "my-service-ci"
-  image = "ghcr.io/org/repo-ci:v1"
-  size_mib = 4096
-  ```
-  - In GitHub Actions, a `Dockerfile`-based repo can build and push that image directly to GHCR with `GITHUB_TOKEN` (`permissions: { packages: write }`) before `mode: build-base`:
-    ```yaml
-    - uses: docker/login-action@v3
-      with:
-        registry: ghcr.io
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    - run: |
-        docker build -f Dockerfile.ci -t ghcr.io/${{ github.repository }}-ci:${{ github.sha }} .
-        docker push ghcr.io/${{ github.repository }}-ci:${{ github.sha }}
-    ```
-    Then pass `registry-username: ${{ github.actor }}`, `registry-password: ${{ secrets.GITHUB_TOKEN }}`, and `extra-args: --image ghcr.io/${{ github.repository }}-ci:${{ github.sha }}` (or pin the tag in `vers-ci.toml`).
-  - Keep `/workspace/repo` free of tracked source files inside the OCI image so `vers-ci-action` syncs cleanly without leftover files.
-  - **Removed-dependency trade-off**: A pre-baked image keeps packages installed at image-build time even if a PR removes one from a lockfile. If strict pruning is required, bake a lockfile hash into the image and fail closed in `setup_cmd` when lockfiles diverge, or rebuild the image whenever lockfiles change.
-- **Host capacity ceilings for heavy suites**: Run `vers_ci.py check --repo . --vmm-url "$VERS_VMM_URL"` to verify your config fits the endpoint's `max_overlay_mb`, `max_dirty_disk_mib`, `max_tenant_sandboxes`, `rate_limits.max_in_flight` (recommended `>= 2 * concurrency`), and `templates.max_size_mib`.
+- **Large dependency trees (> ~1–2 GiB)**: Pre-bake dependencies (plus `python3` on `PATH` and any services like Postgres) into an OCI image and point `vers-ci.toml` at it with `image = "ghcr.io/org/repo-ci:v1"` (and optional `image_size_mib = 4096`). Keep `/workspace/repo` free of tracked source files inside the image so sync leaves no stale files.
+  - In GitHub Actions, a `Dockerfile`-based repo can build and push directly to GHCR with `GITHUB_TOKEN` (`permissions: { packages: write }`) before `mode: build-base`, then pass `registry-username: ${{ github.actor }}`, `registry-password: ${{ secrets.GITHUB_TOKEN }}`, and `extra-args: --image ghcr.io/${{ github.repository }}-ci:${{ github.sha }}`.
+  - **Removed-dependency trade-off**: A pre-baked image keeps packages installed at image-build time even if a PR removes one from a lockfile. Rebuild the image when lockfiles change, or bake a lockfile hash and fail closed in `setup_cmd`.
+- **Check ceilings before running**: Run `python3 scripts/vers-ci/vers_ci.py check --repo . --vmm-url "$VERS_VMM_URL"` to verify `overlay_mb`, `max_dirty_disk_mib`, `concurrency` vs `max_tenant_sandboxes` / `max_in_flight`, template availability, and `image_size_mib`.
 
 ## Step 5: Verify the integration
 
 Before handing off or opening a PR:
 
 1. **Run `vers_ci.py check`**:
-   - Offline: `python3 scripts/vers-ci/vers_ci.py check --repo <target> --json` validates TOML syntax, schema constraints, cache-key calculation, and test file discovery.
-   - Online (with `--vmm-url "$VERS_VMM_URL"`): also verifies `overlay_mb`, `max_dirty_disk_mib`, `concurrency` vs `max_tenant_sandboxes` / `max_in_flight`, template availability, and OCI `size_mib` limits against `GET /v1/capabilities`.
-   - Or run the action directly with `mode: check`.
+   - Offline: `python3 scripts/vers-ci/vers_ci.py check --repo <target>` validates TOML syntax, schema constraints, cache key, and test file discovery.
+   - Online (with `--vmm-url "$VERS_VMM_URL"`): also verifies `overlay_mb`, `max_dirty_disk_mib`, `concurrency` vs `max_tenant_sandboxes` / `max_in_flight`, template availability, and `image_size_mib` against `GET /v1/capabilities`.
 2. **Verify workflow YAML**:
    - Run `actionlint` if installed in the target repository.
    - Check that `build-base` is gated to `main` / `workflow_dispatch`, `test` declares `needs: [build-base]`, and `vars.VERS_VMM_URL != ''` guards jobs when credentials are not yet provisioned.
@@ -236,7 +213,7 @@ Before handing off or opening a PR:
 A base snapshot (`vers-ci-base-<project>-<cache_key>`) is reused **only** on an exact `cache_key` match. Any change to the following forces a clean sandbox boot from `template`:
 
 - `guest_daemon.py` or `repo_tree.py` (action updates roll bases automatically)
-- `template` (and `image` + resolved `manifest_digest` when ingesting an OCI image)
+- `template` (and `image` + resolved `manifest_digest` when `image` is set)
 - `base.setup_cmd`, `base.env`, or any file matching `base.cache_globs`
 - `pr.prep_cmd`, `pr.env`, or any file matching `pr.prep_watch_globs` (when both `prep_cmd` and `prep_watch_globs` are set)
 - `--salt` (if passed via `extra-args`)

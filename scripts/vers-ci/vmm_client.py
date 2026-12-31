@@ -110,8 +110,7 @@ class VmmClient:
         return list(data.get("templates", []))
 
     def get_template(self, name: str) -> dict[str, Any]:
-        quoted = urllib.parse.quote(name, safe="")
-        _, data = self.request_json("GET", f"/v1/templates/{quoted}", timeout=15.0)
+        _, data = self.request_json("GET", f"/v1/templates/{urllib.parse.quote(name, safe='')}", timeout=15.0)
         return data.get("template", data)
 
     def ingest_template(
@@ -120,32 +119,17 @@ class VmmClient:
         name: str,
         image: str,
         size_mib: int | None = None,
-        fmt: str | None = None,
-        force_rebuild: bool = False,
         username: str | None = None,
         password: str | None = None,
-        timeout: float = 60.0,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"name": name, "image": image}
         if size_mib is not None:
             payload["size_mib"] = size_mib
-        if fmt:
-            payload["format"] = fmt
-        if force_rebuild:
-            payload["force_rebuild"] = True
         if username and password:
             payload["username"] = username
             payload["password"] = password
-        _, data = self.request_json("POST", "/v1/templates", payload, timeout=timeout)
+        _, data = self.request_json("POST", "/v1/templates", payload, timeout=60.0)
         return data.get("template", data)
-
-    def delete_template(self, name: str) -> None:
-        quoted = urllib.parse.quote(name, safe="")
-        try:
-            self.request_json("DELETE", f"/v1/templates/{quoted}", timeout=15.0)
-        except VmmError as exc:
-            if exc.status != 404:
-                raise
 
     def list_snapshots(self) -> list[dict[str, Any]]:
         _, data = self.request_json("GET", "/v1/snapshots", timeout=15.0)

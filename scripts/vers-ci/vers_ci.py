@@ -31,7 +31,7 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from config import ConfigError, VersCiConfig, apply_cli_overrides, load_config
+from config import ConfigError, VALID_JUNIT_FORMATS, VersCiConfig, apply_cli_overrides, load_config
 from junit import format_markdown_summary, summarize_latencies, write_junit_xml
 from repo_tree import Tree, checkout_tree, select, tree_digest, write_bundle
 from vmm_client import VmmClient, VmmError
@@ -186,7 +186,21 @@ def ensure_template_ready(client: VmmClient, cfg: VersCiConfig) -> str | None:
             raise VmmError(f"Template {name!r} timed out after {cfg.sandbox.prepare_timeout_secs}s")
         time.sleep(interval)
         interval = min(interval * 1.5, 5.0)
-        rec = client.get_template(name)
+        try:
+            rec = client.get_template(name)
+        except VmmError as exc:
+            if exc.status is not None and exc.status not in (429, 502, 503, 504):
+                raise
+            if time.monotonic() >= deadline:
+                raise VmmError(
+                    f"Template {name!r} timed out after {cfg.sandbox.prepare_timeout_secs}s: {exc}"
+                ) from exc
+            print(
+                f"[template] Transient poll error for {name!r} ({exc}); retrying...",
+                file=sys.stderr,
+                flush=True,
+            )
+            rec = {"status": "building"}
 
 
 def fetch_capabilities(client: VmmClient) -> dict[str, Any]:
@@ -1012,7 +1026,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--keep-pr-snapshot", action="store_true")
     p_run.add_argument("--pattern", action="append", default=[])
     p_run.add_argument("--test-command", default=None)
-    p_run.add_argument("--junit-format", choices=["auto", "bun", "pytest", "generic"], default=None)
+    p_run.add_argument("--junit-format", choices=list(VALID_JUNIT_FORMATS), default=None)
     p_run.add_argument("--setup-cmd", default=None)
     p_run.add_argument("--prep-cmd", default=None)
     p_run.add_argument("--cache-glob", action="append")

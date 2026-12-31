@@ -14,7 +14,7 @@ This guide is for AI coding agents integrating `hdresearch/vers-ci-action` into 
 - **GitHub runner**: Linux runner with Python 3.11+ (the action uses the Python standard library only; no `pip install` on the runner).
 - **Guest template**: Any Burst / `vers-vmm` template with `python3` installed (used to launch `guest_daemon.py` on `sandbox.guest_port`, default `8080`).
 - **Repository configuration**:
-  - Repository variable `VERS_VMM_URL` (e.g., `https://burst.vers.sh`)
+  - Repository variable `VERS_VMM_URL` (e.g., `https://vers.sh`)
   - Repository secret `VERS_API_KEY` (kept on the runner; never passed to guests)
 
 ## Step 1: Inspect the endpoint and target repository
@@ -82,7 +82,7 @@ pattern = ["tests/**/test_*.py"]
 command = ".venv/bin/pytest -v {file}"
 concurrency = 16
 timeout_secs = 120
-junit_format = "pytest" # auto | bun | pytest | generic
+junit_format = "pytest" # auto | bun | pytest | cargo | generic
 suite_name = "my-service-tests"
 
 [sandbox]
@@ -105,7 +105,7 @@ cleanup_pr = true
 - **`project` characters**: Must match `[A-Za-z0-9_.-]+`. Isolates base snapshots when multiple repositories share one tenant.
 - **`test.pattern` glob rules**: Accepts a string or list of strings. Supports `**`, `*`, `?`, leading/intermediate `./`, and bracket classes (`[0-9]`, `[!a-z]`). In multi-pattern configs, any pattern matching 0 files prints a warning on stderr.
 - **`test.command` and `{file}` substitution**: Accepts a string or argv list. When no shell metacharacters (`&&`, `||`, `;`, `|`, `>`, `<`, `` ` ``, `$()`, newlines, or leading `VAR=`) appear, the command runs as direct `argv` with `{file}` replaced safely. When shell syntax is present, the daemon runs `bash -c` (or `sh -c`) and passes the path via `$VERS_CI_TEST_FILE`. If `{file}` is omitted, the test file path is appended as the final argument.
-- **`junit_format`**: Use `"bun"`, `"pytest"`, `"generic"`, or `"auto"` (default). `"auto"` detects Bun and pytest output and falls back to `"generic"`.
+- **`junit_format`**: Use `"bun"`, `"pytest"`, `"cargo"`, `"generic"`, or `"auto"` (default). `"auto"` detects Bun, pytest, and `cargo test` output and falls back to `"generic"`.
 
 ## Step 3: Write `.github/workflows/vers-ci.yml`
 
@@ -188,6 +188,7 @@ Understand the two modes of `pr.prep_cmd`:
 ### Overlay size, `/tmp`, and self-serve OCI templates
 
 - **`sandbox.overlay_mb` sizes both root overlay and `/tmp`**: `vers-vmm` clamps `overlay_mb` to `16..=4096` MiB (further capped by the host's `--overlay-mb`, default `256`) and mounts `/tmp` tmpfs at `max(overlay_mb, 256)` MiB. Guest RAM does not control `/tmp` size.
+- **Compiled Rust repos**: Put `CARGO_TARGET_DIR=/tmp/cargo-target` so build artifacts stay out of `/workspace/repo` and survive snapshots, and set `CARGO_PROFILE_DEV_DEBUG=0` (or pre-bake dependencies into `image`) so `target/` fits comfortably inside `overlay_mb`.
 - **Large dependency trees (> ~1–2 GiB)**: Pre-bake dependencies (plus `python3` on `PATH` and any services like Postgres) into an OCI image and point `vers-ci.toml` at it with `image = "ghcr.io/org/repo-ci:v1"` (and optional `image_size_mib = 4096`). Keep `/workspace/repo` free of tracked source files inside the image so sync leaves no stale files.
   - In GitHub Actions, a `Dockerfile`-based repo can build and push directly to GHCR with `GITHUB_TOKEN` (`permissions: { packages: write }`) before `mode: build-base`, then pass `registry-username: ${{ github.actor }}`, `registry-password: ${{ secrets.GITHUB_TOKEN }}`, and `extra-args: --image ghcr.io/${{ github.repository }}-ci:${{ github.sha }}`.
   - **Removed-dependency trade-off**: A pre-baked image keeps packages installed at image-build time even if a PR removes one from a lockfile. Rebuild the image when lockfiles change, or bake a lockfile hash and fail closed in `setup_cmd`.
@@ -203,7 +204,7 @@ Before handing off or opening a PR:
 2. **Verify workflow YAML**:
    - Run `actionlint` if installed in the target repository.
    - Check that `build-base` is gated to `main` / `workflow_dispatch`, `test` declares `needs: [build-base]`, and `vars.VERS_VMM_URL != ''` guards jobs when credentials are not yet provisioned.
-4. **Live smoke test (when `VERS_VMM_URL` and `VERS_API_KEY` are available)**:
+3. **Live smoke test (when `VERS_VMM_URL` and `VERS_API_KEY` are available)**:
    - Run `build-base`, then run `run` and inspect the summary, per-file test counts, and JUnit XML.
    - **Check for fake passes**: `vers-ci` warns on stderr and emits 0 passing JUnit testcases if a passing file ran 0 tests, and fails any file with `tests_failed > 0` even if a wrapper exited `0`. Confirm `tests_passed` matches the real suite count.
    - Run one negative control (temporarily break an assertion in a test file) and confirm `run` exits `1` and records the failure in JUnit XML, then revert the change.
